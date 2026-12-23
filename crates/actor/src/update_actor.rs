@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use contract::{Actor, Context, Pipeline, Result};
@@ -9,7 +10,7 @@ use resolver::{ArtifactSource, Edge, ResolvedArtifact};
 use crate::install_actor::{
     manifest_packages, manifest_specifiers, project_importer, project_specifiers,
 };
-use crate::lock_state::{InstallMode, save_lockfile, with_lock_preference};
+use crate::lock_state::{InstallMode, lock_use, save_lockfile};
 use crate::outdated_actor::with_requirement;
 use crate::scripts::{run_install_scripts, script_policy};
 use crate::summary::{report_changes, report_installed};
@@ -58,10 +59,15 @@ impl Actor<UpdatePayload> for UpdateActor {
             .map(|package| self.request(package, lockfile.as_ref()))
             .collect();
         let updates_everything = self.payload.packages.is_empty();
-        let preferred = lockfile.as_ref().filter(|_| !updates_everything);
+        let refreshed = lockfile
+            .as_ref()
+            .filter(|_| updates_everything)
+            .map_or_else(BTreeSet::new, |lockfile| {
+                lockfile.reachable_from(ROOT_IMPORTER)
+            });
         let importers = vec![project_importer(&self.context, &package_json, packages)];
         let graph = InstallPipe::new(&self.context, importers)
-            .with_lockfile(preferred)
+            .with_lockfile(lockfile.as_ref(), &refreshed)
             .into_graph()
             .await?;
         LinkerPipe::new(&self.context, graph.clone()).run().await?;
@@ -125,7 +131,10 @@ impl UpdateActor {
     /// locked versions.
     fn request(&self, package: InstallPackage, lockfile: Option<&Lockfile>) -> InstallPackage {
         if !self.is_target(&package.name) {
-            return with_lock_preference(lockfile, package);
+            return InstallPackage {
+                lock_use: lock_use(lockfile, ROOT_IMPORTER, &package),
+                ..package
+            };
         }
         let is_registry_dependency =
             DependencySpec::parse(&package.name, package.version.as_deref())

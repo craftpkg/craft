@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -35,7 +35,7 @@ pub struct InstallPipe {
     importers: Vec<ImporterRequest>,
     context: Context,
     resolver: Resolver,
-    // One slot per distinct name + spec; it holds the node that request resolved to.
+    // One slot per distinct request, lock use included; it holds the node that request resolved to.
     requests: Mutex<HashMap<String, RequestSlot>>,
     // Nodes already being fetched, so each version is downloaded and walked once.
     claimed_nodes: Mutex<HashSet<NodeId>>,
@@ -54,10 +54,15 @@ impl InstallPipe {
         }
     }
 
-    /// Resolves against `lockfile` first, so locked versions need no registry metadata.
-    pub fn with_lockfile(mut self, lockfile: Option<&Lockfile>) -> Self {
+    /// Resolves against `lockfile` first, so locked versions need no registry metadata. The
+    /// packages under the `refreshed` keys answer only the requests pinned to them.
+    pub fn with_lockfile(
+        mut self,
+        lockfile: Option<&Lockfile>,
+        refreshed: &BTreeSet<String>,
+    ) -> Self {
         if let Some(lockfile) = lockfile {
-            self.resolver = self.resolver.with_lockfile(lockfile);
+            self.resolver = self.resolver.with_lockfile(lockfile, refreshed);
         }
         self
     }

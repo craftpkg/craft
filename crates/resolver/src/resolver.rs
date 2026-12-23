@@ -9,7 +9,7 @@ use contract::{Context, LockfileError, Result, SpecError};
 use lockfile::Lockfile;
 use network::Network;
 use package::{DependencySpec, InstallPackage};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -38,8 +38,10 @@ impl Resolver {
         }
     }
 
-    pub fn with_lockfile(mut self, lockfile: &Lockfile) -> Self {
-        self.locked = LockPreferences::from_lockfile(lockfile);
+    /// Answers requests from `lockfile` as their [`package::LockUse`] allows. The packages under
+    /// the `refreshed` keys are not preferred for anything, only pinned to.
+    pub fn with_lockfile(mut self, lockfile: &Lockfile, refreshed: &BTreeSet<String>) -> Self {
+        self.locked = LockPreferences::from_lockfile(lockfile, refreshed);
         self
     }
 
@@ -61,10 +63,7 @@ impl Resolver {
             | DependencySpec::Alias {
                 name, requirement, ..
             } => {
-                let locked = package
-                    .prefer_locked
-                    .then(|| self.locked.registry(name, requirement))
-                    .flatten();
+                let locked = self.locked.registry(&package.lock_use, name, requirement);
                 if let Some(artifact) = locked {
                     debug::info!("Using locked {name}@{}", artifact.version);
                     return Ok(artifact);
@@ -93,15 +92,21 @@ impl Resolver {
                 resolve_remote_tarball(&self.context, &self.network, requested_name, url).await
             }
             DependencySpec::Git { url, .. } => {
-                let locked = package.prefer_locked.then_some(&self.locked);
-                let locked_commit = locked.and_then(|locked| locked.git_commit_for_spec(url));
+                let locked_commit = self.locked.git_commit(&package.lock_use, url);
                 if self.is_frozen && locked_commit.is_none() {
                     return Err(LockfileError::NotLocked {
                         dependency: package.to_string(),
                     }
                     .into());
                 }
-                resolve_git(&self.context, &self.network, requested_name, url, locked).await
+                resolve_git(
+                    &self.context,
+                    &self.network,
+                    requested_name,
+                    url,
+                    locked_commit,
+                )
+                .await
             }
             DependencySpec::Workspace { .. } => Err(SpecError::Unsupported {
                 kind: spec.kind(),

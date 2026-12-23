@@ -218,6 +218,47 @@ fn keeps_locked_versions_when_newer_ones_are_published() {
 }
 
 #[test]
+fn keeps_the_locked_version_of_each_direct_dependency() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.0.0"));
+    let project = Project::new(&registry, json!({ "dependencies": { "ms": "^2.0.0" } }));
+    project.craft().arg("install").assert().success();
+    registry.publish(PackageFixture::new("ms", "2.1.0"));
+    project.write_file(
+        "package.json",
+        &json!({ "dependencies": { "ms": "^2.0.0", "b": "npm:ms@2.1.0" } }).to_string(),
+    );
+    project.craft().arg("install").assert().success();
+    let lock = project.read_file("craft.lock");
+
+    for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+        std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
+        project.craft().args(args).assert().success();
+
+        assert_eq!(project.required_version("ms"), Ok("2.0.0".to_string()));
+        assert_eq!(project.required_version("b"), Ok("2.1.0".to_string()));
+        assert_eq!(project.read_file("craft.lock"), lock);
+    }
+}
+
+#[test]
+fn resolves_a_direct_dependency_whose_locked_package_is_missing() {
+    let registry = MockRegistry::start();
+    publish_react_stack(&registry);
+    let project = Project::new(&registry, json!({ "dependencies": { "ms": "^2.0.0" } }));
+    project.craft().arg("install").assert().success();
+    let complete_lock = project.read_file("craft.lock");
+    let mut lock = lockfile(&project);
+    lock["packages"] = json!({});
+    project.write_file("craft.lock", &lock.to_string());
+
+    project.craft().arg("install").assert().success();
+
+    assert_eq!(project.required_version("ms"), Ok("2.1.3".to_string()));
+    assert_eq!(project.read_file("craft.lock"), complete_lock);
+}
+
+#[test]
 fn re_resolves_only_dependencies_whose_specifier_changed() {
     let registry = MockRegistry::start();
     publish_react_stack(&registry);

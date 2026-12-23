@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use contract::{Actor, Context, LockfileError, Pipeline, Result};
@@ -7,8 +7,7 @@ use package::{InstallPackage, PackageJson};
 use pipeline::{ImporterRequest, InstallPipe, LinkerPipe, Specifiers};
 
 use crate::lock_state::{
-    InstallMode, is_up_to_date, lock_differences, mark_installed, save_lockfile,
-    with_lock_preference,
+    InstallMode, is_up_to_date, lock_differences, lock_use, mark_installed, save_lockfile,
 };
 use crate::scripts::{run_install_scripts, script_policy};
 use crate::summary::{report_changes, report_installed};
@@ -59,12 +58,16 @@ impl Actor<InstallOptions> for InstallActor {
         let packages: Vec<InstallPackage> = manifest_packages(&package_json)
             .into_iter()
             .filter(|package| self.is_installed_in_this_mode(package))
-            .map(|package| with_lock_preference(lockfile.as_ref(), package))
+            .map(|package| InstallPackage {
+                lock_use: lock_use(lockfile.as_ref(), ROOT_IMPORTER, &package),
+                ..package
+            })
             .collect();
         debug::trace!("Installing packages from package.json: {packages:?}");
 
         let importers = vec![project_importer(&self.context, &package_json, packages)];
-        let mut pipe = InstallPipe::new(&self.context, importers).with_lockfile(lockfile.as_ref());
+        let mut pipe = InstallPipe::new(&self.context, importers)
+            .with_lockfile(lockfile.as_ref(), &BTreeSet::new());
         if is_frozen {
             pipe = pipe.frozen();
         }

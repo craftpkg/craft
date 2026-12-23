@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use contract::{Context, Result};
 use lockfile::{LockedDependency, LockedSource, Lockfile, ROOT_IMPORTER};
-use package::{DependencySection, InstallPackage, PackageJson};
+use node_semver::Version;
+use package::{DependencySection, InstallPackage, LockUse, PackageJson};
 use pipeline::{INSTALLED_STATE, ScriptPolicy, Specifiers, VIRTUAL_STORE_DIR, lockfile_from_graph};
 use resolver::ResolutionGraph;
 
@@ -48,18 +49,22 @@ fn installed_state(lockfile: &Lockfile, mode: &InstallMode<'_>) -> Result<String
     ))
 }
 
-/// Whether the lockfile may answer `package`: only while package.json still lists it with
-/// the specifier that was locked. A changed specifier is resolved afresh, though its own
-/// dependencies may still come from the lockfile.
-pub(crate) fn with_lock_preference(
+/// How the lockfile answers one of `importer`'s own dependencies: with the version its entry
+/// locked while package.json still lists it with that specifier, else with the highest version
+/// another importer locked for the same name and specifier. Otherwise it is resolved afresh,
+/// though its own dependencies may still come from the lockfile.
+pub(crate) fn lock_use(
     lockfile: Option<&Lockfile>,
-    package: InstallPackage,
-) -> InstallPackage {
-    if locked_entry(lockfile, &package).is_some() {
-        package
-    } else {
-        package.without_lock()
-    }
+    importer: &str,
+    package: &InstallPackage,
+) -> LockUse {
+    let Some(lockfile) = lockfile else {
+        return LockUse::Fresh;
+    };
+    locked_entry(lockfile, importer, package)
+        .and_then(|entry| pinned_key(lockfile, entry))
+        .or_else(|| highest_key_elsewhere(lockfile, importer, package))
+        .map_or(LockUse::Fresh, |key| LockUse::Pinned(key.to_string()))
 }
 
 /// True when package.json, craft.lock and `node_modules` all agree, so there is nothing to do.
@@ -94,10 +99,10 @@ pub(crate) fn lock_differences(lockfile: &Lockfile, package_json: &PackageJson) 
     let packages = manifest_packages(package_json);
     let mut differences: Vec<String> = packages
         .iter()
-        .filter(|package| locked_entry(Some(lockfile), package).is_none())
+        .filter(|package| locked_entry(lockfile, ROOT_IMPORTER, package).is_none())
         .map(|package| {
             let specifier = package.version.as_deref().unwrap_or_default();
-            let locked = locked_section(lockfile, package.section())
+            let locked = locked_section(lockfile, ROOT_IMPORTER, package.section())
                 .and_then(|section| section.get(&package.name));
             match locked {
                 Some(locked) => format!(
@@ -110,7 +115,7 @@ pub(crate) fn lock_differences(lockfile: &Lockfile, package_json: &PackageJson) 
         .collect();
 
     for section in DependencySection::INSTALLED {
-        let Some(locked) = locked_section(lockfile, section) else {
+        let Some(locked) = locked_section(lockfile, ROOT_IMPORTER, section) else {
             continue;
         };
         let unlisted = locked.keys().filter(|name| {
@@ -128,26 +133,58 @@ fn is_declared_in(package: &InstallPackage, name: &str, section: DependencySecti
     package.section() == section && package.name == name
 }
 
-fn locked_section(
-    lockfile: &Lockfile,
+fn locked_section<'a>(
+    lockfile: &'a Lockfile,
+    importer: &str,
     section: DependencySection,
-) -> Option<&BTreeMap<String, LockedDependency>> {
-    let root = lockfile.importer(ROOT_IMPORTER)?;
+) -> Option<&'a BTreeMap<String, LockedDependency>> {
+    let importer = lockfile.importer(importer)?;
     match section {
-        DependencySection::Dependencies => Some(&root.dependencies),
-        DependencySection::DevDependencies => Some(&root.dev_dependencies),
-        DependencySection::OptionalDependencies => Some(&root.optional_dependencies),
+        DependencySection::Dependencies => Some(&importer.dependencies),
+        DependencySection::DevDependencies => Some(&importer.dev_dependencies),
+        DependencySection::OptionalDependencies => Some(&importer.optional_dependencies),
         DependencySection::PeerDependencies => None,
     }
 }
 
 fn locked_entry<'a>(
-    lockfile: Option<&'a Lockfile>,
+    lockfile: &'a Lockfile,
+    importer: &str,
     package: &InstallPackage,
 ) -> Option<&'a LockedDependency> {
-    locked_section(lockfile?, package.section())?
+    locked_section(lockfile, importer, package.section())?
         .get(&package.name)
         .filter(|locked| Some(&locked.specifier) == package.version.as_ref())
+}
+
+/// The package key an entry pins to: none for a local link, or when the package itself is
+/// missing from the lockfile.
+fn pinned_key<'a>(lockfile: &Lockfile, entry: &'a LockedDependency) -> Option<&'a str> {
+    let is_locked_package =
+        entry.local_dir().is_none() && lockfile.packages.contains_key(&entry.version);
+    is_locked_package.then_some(entry.version.as_str())
+}
+
+fn highest_key_elsewhere<'a>(
+    lockfile: &'a Lockfile,
+    importer: &str,
+    package: &InstallPackage,
+) -> Option<&'a str> {
+    lockfile
+        .importers
+        .iter()
+        .filter(|(id, _)| *id != importer)
+        .flat_map(|(_, other)| {
+            [
+                &other.dependencies,
+                &other.dev_dependencies,
+                &other.optional_dependencies,
+            ]
+        })
+        .filter_map(|section| section.get(&package.name))
+        .filter(|entry| Some(&entry.specifier) == package.version.as_ref())
+        .filter_map(|entry| pinned_key(lockfile, entry))
+        .max_by_key(|key| (Version::parse(&lockfile.packages[*key].version).ok(), *key))
 }
 
 /// What `node_modules` was last laid out from, so an unchanged project can skip the install
@@ -157,4 +194,88 @@ fn installed_state_path(context: &Context) -> std::path::PathBuf {
         .root_node_modules()
         .join(VIRTUAL_STORE_DIR)
         .join(INSTALLED_STATE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lockfile::{Importer, LockedPackage};
+
+    #[test]
+    fn test_lock_use_reuses_another_importers_version() {
+        let lockfile = lockfile(&[("a", "^19", "react@19.1.0")]);
+
+        assert_eq!(
+            lock_use(Some(&lockfile), "b", &react("^19")),
+            LockUse::Pinned("react@19.1.0".to_string())
+        );
+        assert_eq!(
+            lock_use(Some(&lockfile), "b", &react("^19.1")),
+            LockUse::Fresh
+        );
+        assert_eq!(lock_use(None, "b", &react("^19")), LockUse::Fresh);
+    }
+
+    #[test]
+    fn test_lock_use_prefers_the_importers_own_version() {
+        let lockfile = lockfile(&[
+            ("a", "^19", "react@19.10.0"),
+            ("b", "^19", "react@19.1.0"),
+            ("c", "^19", "react@19.9.0"),
+        ]);
+
+        assert_eq!(
+            lock_use(Some(&lockfile), "b", &react("^19")),
+            LockUse::Pinned("react@19.1.0".to_string())
+        );
+        assert_eq!(
+            lock_use(Some(&lockfile), "d", &react("^19")),
+            LockUse::Pinned("react@19.10.0".to_string())
+        );
+    }
+
+    #[test]
+    fn test_lock_use_skips_local_links_and_missing_packages() {
+        let mut lockfile = lockfile(&[
+            ("a", "^19", "workspace:packages/react"),
+            ("b", "^19", "react@19.1.0"),
+        ]);
+        lockfile.packages.clear();
+
+        for importer in ["a", "b", "c"] {
+            assert_eq!(
+                lock_use(Some(&lockfile), importer, &react("^19")),
+                LockUse::Fresh
+            );
+        }
+    }
+
+    fn react(specifier: &str) -> InstallPackage {
+        InstallPackage::new("react".to_string(), Some(specifier.to_string()), false)
+    }
+
+    /// Each `(importer, specifier, key)` locks `react` in one importer.
+    fn lockfile(entries: &[(&str, &str, &str)]) -> Lockfile {
+        let importers = entries.iter().map(|(importer, specifier, key)| {
+            let locked = LockedDependency {
+                specifier: specifier.to_string(),
+                version: key.to_string(),
+            };
+            let importer_entry = Importer {
+                dependencies: BTreeMap::from([("react".to_string(), locked)]),
+                ..Importer::default()
+            };
+            (importer.to_string(), importer_entry)
+        });
+        let packages = entries.iter().filter_map(|(_, _, key)| {
+            let version = key.strip_prefix("react@")?;
+            let source = LockedSource::Registry {
+                tarball: String::new(),
+                integrity: None,
+            };
+            let package = LockedPackage::new("react", version, source);
+            Some((key.to_string(), package))
+        });
+        Lockfile::new(importers.collect(), packages.collect())
+    }
 }

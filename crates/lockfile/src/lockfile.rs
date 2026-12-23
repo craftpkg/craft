@@ -77,7 +77,7 @@ pub struct LockedPackage {
 }
 
 /// Where a package came from. Paths are relative to the directory craft.lock is in.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum LockedSource {
     Registry {

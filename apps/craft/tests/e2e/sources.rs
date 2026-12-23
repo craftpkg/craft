@@ -282,6 +282,35 @@ fn keeps_a_git_dependency_on_its_locked_commit() {
     );
 }
 
+#[test]
+fn keeps_git_dependencies_from_one_repository_on_their_own_commits() {
+    let registry = MockRegistry::start();
+    let project = Project::new(&registry, json!({}));
+    let url = git_repository(&project);
+    project.write_file(
+        "package.json",
+        &json!({
+            "dependencies": {
+                "tagged": format!("git+{url}#v1.0.0"),
+                "head": format!("git+{url}"),
+            }
+        })
+        .to_string(),
+    );
+    project.craft().arg("install").assert().success();
+
+    for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+        std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
+        project.craft().args(args).assert().success();
+
+        assert_eq!(project.required_version("tagged"), Ok("1.0.0".to_string()));
+        assert_eq!(
+            project.required_version("head"),
+            Ok("2.0.0-dev".to_string())
+        );
+    }
+}
+
 /// A repository with `v1.0.0` (lightweight tag), `v1.1.0` (annotated tag) and an untagged
 /// `2.0.0-dev` commit on `main`, returned as a `file://` URL.
 fn git_repository(project: &Project) -> String {

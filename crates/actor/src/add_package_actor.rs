@@ -8,9 +8,10 @@ use resolver::{ArtifactSource, Edge, ResolvedArtifact};
 use crate::install_actor::{
     manifest_packages, manifest_specifiers, project_importer, project_specifiers,
 };
-use crate::lock_state::{InstallMode, save_lockfile, with_lock_preference};
+use crate::lock_state::{InstallMode, lock_use, save_lockfile};
 use crate::scripts::{run_install_scripts, script_policy};
 use crate::summary::{report_changes, report_installed};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 #[derive(Debug)]
@@ -58,13 +59,16 @@ impl Actor<AddActorPayload> for AddPackageActor {
         let existing: Vec<InstallPackage> = manifest_packages(&package_json)
             .into_iter()
             .filter(|package| !added.iter().any(|added| added.name == package.name))
-            .map(|package| with_lock_preference(lockfile.as_ref(), package))
+            .map(|package| InstallPackage {
+                lock_use: lock_use(lockfile.as_ref(), ROOT_IMPORTER, &package),
+                ..package
+            })
             .collect();
 
         let packages = [existing, added.clone()].concat();
         let importers = vec![project_importer(&self.context, &package_json, packages)];
         let mut graph = InstallPipe::new(&self.context, importers)
-            .with_lockfile(lockfile.as_ref())
+            .with_lockfile(lockfile.as_ref(), &BTreeSet::new())
             .into_graph()
             .await?;
         let project = graph

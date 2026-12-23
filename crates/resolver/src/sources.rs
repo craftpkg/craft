@@ -7,7 +7,6 @@ use package::{PackageJson, PlatformConstraints};
 use tarball::gzip::unzip;
 
 use crate::git::{GitSpec, checkout, resolve_commit};
-use crate::locked::LockPreferences;
 use crate::resolved_artifact::{git_package_dir, short_hash};
 use crate::{ArtifactSource, ResolvedArtifact};
 
@@ -103,7 +102,7 @@ pub(crate) async fn resolve_remote_tarball(
     .await
 }
 
-/// A git dependency, pinned to the commit its committish names. Hosted repositories are
+/// A git dependency, pinned to `locked_commit` or else to the commit its committish names. Hosted repositories are
 /// downloaded as the host's tarball of that commit; others, or hosted ones the tarball can't be
 /// fetched for (private repositories), are checked out with git.
 pub(crate) async fn resolve_git(
@@ -111,10 +110,9 @@ pub(crate) async fn resolve_git(
     network: &Network,
     requested_name: Option<&str>,
     spec: &str,
-    locked: Option<&LockPreferences>,
+    locked_commit: Option<&str>,
 ) -> Result<ResolvedArtifact> {
     let git_spec = GitSpec::parse(spec).ok_or_else(|| anyhow!("invalid git dependency: {spec}"))?;
-    let locked_commit = locked.and_then(|locked| locked.git_commit(&git_spec.clone_url));
     let sha = match locked_commit {
         Some(commit) => commit.to_string(),
         None => resolve_commit(&git_spec).await?,

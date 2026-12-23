@@ -15,9 +15,19 @@ pub struct InstallPackage {
     pub base_dir: Option<PathBuf>,
     /// From the project's `optionalDependencies`: skipped instead of failing the install.
     pub is_optional: bool,
-    /// Whether a version from craft.lock may answer this request. Off for packages the user
-    /// just asked for and for project dependencies whose specifier changed.
-    pub prefer_locked: bool,
+    pub lock_use: LockUse,
+}
+
+/// How craft.lock may answer a request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LockUse {
+    /// With the highest locked version that fits, if any.
+    #[default]
+    Preferred,
+    /// Not at all: the user just asked for the package, or its specifier changed.
+    Fresh,
+    /// With exactly the package under this craft.lock key.
+    Pinned(String),
 }
 
 impl InstallPackage {
@@ -28,7 +38,7 @@ impl InstallPackage {
             is_dev,
             base_dir: None,
             is_optional: false,
-            prefer_locked: true,
+            lock_use: LockUse::default(),
         }
     }
 
@@ -49,7 +59,12 @@ impl InstallPackage {
     }
 
     pub fn without_lock(mut self) -> Self {
-        self.prefer_locked = false;
+        self.lock_use = LockUse::Fresh;
+        self
+    }
+
+    pub fn pinned(mut self, key: &str) -> Self {
+        self.lock_use = LockUse::Pinned(key.to_string());
         self
     }
 
@@ -60,9 +75,14 @@ impl InstallPackage {
 
     pub fn to_cache_key(&self) -> String {
         let spec = self.version.as_deref().unwrap_or("latest");
-        match &self.base_dir {
+        let request = match &self.base_dir {
             Some(base_dir) => format!("{}-{spec}@{}", self.name, base_dir.display()),
             None => format!("{}-{spec}", self.name),
+        };
+        match &self.lock_use {
+            LockUse::Preferred => format!("{request} (preferred)"),
+            LockUse::Fresh => format!("{request} (fresh)"),
+            LockUse::Pinned(key) => format!("{request} (pinned to {key})"),
         }
     }
 
@@ -90,6 +110,20 @@ impl Display for InstallPackage {
 #[cfg(test)]
 mod tests {
     use crate::InstallPackage;
+
+    #[test]
+    fn test_cache_key_separates_lock_use() {
+        let react = InstallPackage::new("react".to_string(), Some("^19".to_string()), false);
+
+        let keys = std::collections::BTreeSet::from([
+            react.to_cache_key(),
+            react.clone().without_lock().to_cache_key(),
+            react.clone().pinned("react@19.1.0").to_cache_key(),
+            react.pinned("react@19.2.0").to_cache_key(),
+        ]);
+
+        assert_eq!(keys.len(), 4);
+    }
 
     #[test]
     fn test_new_package() {
