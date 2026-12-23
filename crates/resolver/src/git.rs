@@ -8,6 +8,22 @@ use tokio::process::Command;
 const SEMVER_PREFIX: &str = "semver:";
 const FULL_SHA_LENGTH: usize = 40;
 const MIN_SHORT_SHA_LENGTH: usize = 7;
+const SHA256_LENGTH: usize = 64;
+/// The protocols git dependencies may use. Git has others that run a command named in the URL, such
+/// as `ext::`, and turns `<name>::` into any `git-remote-<name>` program it finds.
+const PROTOCOLS: [&str; 5] = ["file", "git", "http", "https", "ssh"];
+/// Variables that point git at a repository. Git sets some of them for the hooks it runs, where they
+/// would make git work on the user's own repository instead of the dependency's.
+const REPOSITORY_VARIABLES: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
 const HOSTS: [(&str, Host); 3] = [
     ("github.com", Host::GitHub),
     ("gitlab.com", Host::GitLab),
@@ -98,6 +114,36 @@ impl GitSpec {
             committish,
         })
     }
+
+    /// Fails when git or ssh could take a part of the spec for an option or a command to run. Specs
+    /// come from any package's manifest, so they can't be trusted.
+    pub fn check(&self) -> Result<()> {
+        let url = &self.clone_url;
+        let address = match url.split_once("://") {
+            _ if url.starts_with("git@") => url,
+            Some((protocol, address)) if PROTOCOLS.contains(&protocol) => address,
+            _ => bail!("{url} is not a {} URL", PROTOCOLS.join(", ")),
+        };
+        // Git decodes the URL before it looks for the host, and takes an IPv6 host out of its
+        // brackets.
+        let address = percent_decode(address);
+        let authority = address.split('/').next().unwrap_or_default();
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        if is_option(host) {
+            bail!("{host} is not a host name");
+        }
+        // ssh gets `user@host` as one argument. Elsewhere the user can be a token with any start.
+        let is_ssh_option = url.starts_with("ssh://") && is_option(authority);
+        if is_ssh_option {
+            bail!("{authority} is not a user and host name");
+        }
+        match &self.committish {
+            Committish::Ref(reference) if reference.starts_with('-') => {
+                bail!("{reference} is not a branch, tag or commit")
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 impl HostedRepo {
@@ -152,7 +198,7 @@ pub(crate) async fn resolve_commit(spec: &GitSpec) -> Result<String> {
         return Ok(reference.clone());
     }
 
-    let output = git(&["ls-remote", &spec.clone_url], None).await?;
+    let output = git(&["ls-remote", "--", &spec.clone_url], None).await?;
     let refs = parse_ls_remote(&output);
     select_commit(&refs, &spec.committish).ok_or_else(|| {
         anyhow!(
@@ -168,7 +214,7 @@ pub(crate) async fn resolve_commit(spec: &GitSpec) -> Result<String> {
 pub(crate) async fn checkout(clone_url: &str, sha: &str, dir: &Path) -> Result<()> {
     git(&["init", "--quiet"], Some(dir)).await?;
     let fetched = git(
-        &["fetch", "--quiet", "--depth", "1", clone_url, sha],
+        &["fetch", "--quiet", "--depth", "1", "--", clone_url, sha],
         Some(dir),
     )
     .await;
@@ -176,6 +222,7 @@ pub(crate) async fn checkout(clone_url: &str, sha: &str, dir: &Path) -> Result<(
         let all_refs = [
             "fetch",
             "--quiet",
+            "--",
             clone_url,
             "+refs/heads/*:refs/remotes/origin/*",
             "+refs/tags/*:refs/tags/*",
@@ -183,13 +230,17 @@ pub(crate) async fn checkout(clone_url: &str, sha: &str, dir: &Path) -> Result<(
         git(&all_refs, Some(dir)).await?;
     }
     let target = if fetched.is_ok() { "FETCH_HEAD" } else { sha };
-    git(&["checkout", "--quiet", target], Some(dir)).await?;
+    // After `--` come paths, so the commit goes before it.
+    git(&["checkout", "--quiet", target, "--"], Some(dir)).await?;
     Ok(())
 }
 
 async fn git(args: &[&str], dir: Option<&Path>) -> Result<String> {
     let mut command = Command::new("git");
     command.args(args).env("GIT_TERMINAL_PROMPT", "0");
+    for variable in REPOSITORY_VARIABLES {
+        command.env_remove(variable);
+    }
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
@@ -206,6 +257,33 @@ async fn git(args: &[&str], dir: Option<&Path>) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Whether ssh would take a part of an address, without its brackets, for an option.
+fn is_option(part: &str) -> bool {
+    part.trim_start_matches('[').starts_with('-')
+}
+
+/// Decodes `%2D` to `-`, leaving a `%` that no two hexadecimal digits follow as it is.
+fn percent_decode(text: &str) -> String {
+    let mut parts = text.split('%');
+    let mut decoded = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        let byte = part
+            .get(..2)
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        match byte {
+            Some(byte) => {
+                decoded.push(byte);
+                decoded.extend(&part.as_bytes()[2..]);
+            }
+            None => {
+                decoded.push(b'%');
+                decoded.extend(part.as_bytes());
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn parse_committish(committish: &str) -> Option<Committish> {
@@ -253,6 +331,12 @@ fn select_commit(refs: &[(String, String)], committish: &Committish) -> Option<S
             .max_by(|(a, ..), (b, ..)| a.cmp(b))
             .and_then(|(_, tag, _)| select_commit(refs, &Committish::Ref(tag.to_string()))),
     }
+}
+
+/// Whether `commit`, possibly read from craft.lock, is a commit id, whole or shortened.
+pub(crate) fn is_commit(commit: &str) -> bool {
+    let has_sha_length = (MIN_SHORT_SHA_LENGTH..=SHA256_LENGTH).contains(&commit.len());
+    has_sha_length && commit.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 fn is_full_sha(reference: &str) -> bool {
@@ -340,6 +424,70 @@ mod tests {
 
         let local = GitSpec::parse("git+file:///tmp/repo#v1.0.0").unwrap();
         assert_eq!(local.clone_url, "file:///tmp/repo");
+    }
+
+    #[test]
+    fn test_accepts_the_protocols_npm_does() {
+        for spec in [
+            "user/repo#v1.0.0",
+            "github:user/repo",
+            "gist:abc123",
+            "git@github.com:user/repo.git",
+            "git://example.com/repo.git",
+            "git+https://token@example.com/repo.git#feature/-x",
+            "git+https://-token@example.com/repo.git",
+            "git+http://example.com/repo.git",
+            "git+ssh://git@example.com:2222/repo.git",
+            "git+ssh://git@host:2222/x.git",
+            "git+ssh://git@[::1]/x.git",
+            "git+file:///tmp/repo#semver:^1.0.0",
+        ] {
+            assert!(GitSpec::parse(spec).unwrap().check().is_ok(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn test_rejects_options_and_commands() {
+        for spec in [
+            "git+--upload-pack=x;://",
+            "git+-u x://github.com/a/b",
+            "git+ext::sh -c x ://y",
+            "git+fd::17/x://y",
+            "git+other://example.com/repo",
+            "git+ssh://-oProxyCommand=x/repo",
+            "git+ssh://git@-oProxyCommand=x/repo",
+            "git@-oProxyCommand=x:repo",
+            "git+ssh://%2DoProxyCommand=x/x",
+            "git+ssh://[-oProxyCommand=x]/x",
+            "git+ssh://a@[-oX=y]/x",
+            "git+ssh://a%40%5b%2doX=y]/x",
+            "git+ssh://-oX=y%2F@host/x",
+            "git+ssh://-oX=y@host/x",
+            "git+ssh://%2DoX=y@host/x",
+            "git+ssh://[-oX=y@host]/x",
+            "-oX=y@host:path",
+            "user/repo#--upload-pack=x",
+        ] {
+            let is_safe = GitSpec::parse(spec).is_some_and(|spec| spec.check().is_ok());
+            assert!(!is_safe, "{spec}");
+        }
+    }
+
+    #[test]
+    fn test_percent_decode() {
+        assert_eq!(percent_decode("a%2Db%2d%C3%A9"), "a-b-é");
+        assert_eq!(percent_decode("100%, %zz, %é%2"), "100%, %zz, %é%2");
+        assert_eq!(percent_decode("%252D"), "%2D");
+    }
+
+    #[test]
+    fn test_commits_are_hexadecimal() {
+        for commit in ["abc1234", &"a".repeat(40), &"0".repeat(64)] {
+            assert!(is_commit(commit), "{commit}");
+        }
+        for commit in ["", "abc", "main", "--upload-pack=x", "abc1234/../x"] {
+            assert!(!is_commit(commit), "{commit}");
+        }
     }
 
     #[test]

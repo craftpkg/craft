@@ -311,6 +311,138 @@ fn keeps_git_dependencies_from_one_repository_on_their_own_commits() {
     }
 }
 
+/// A repository whose remote is a real one, so `git ls-remote` without a URL has work to do.
+#[cfg(unix)]
+fn project_in_a_repository(registry: &MockRegistry) -> (Project, String) {
+    let project = Project::new(registry, json!({}));
+    let url = git_repository(&project);
+    git(project.path(), &["init", "--quiet"]);
+    git(project.path(), &["remote", "add", "origin", &url]);
+    (project, url)
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_git_dependencies_that_would_run_a_command() {
+    let registry = MockRegistry::start();
+    let (project, url) = project_in_a_repository(&registry);
+    let marker = project.path().join("marker");
+    let touch = format!("touch {}", marker.display());
+
+    for spec in [
+        format!("git+--upload-pack={touch};://"),
+        format!("git+--upload-pack={touch};://github.com/a/b"),
+        format!("git+ext::{touch} ://x"),
+        "git+fd::17/x://y".to_string(),
+        format!("git+ssh://-oProxyCommand={touch}/x"),
+        format!("git+ssh://git@-oProxyCommand={touch}/x"),
+        format!("git+{url}#--upload-pack={touch}"),
+    ] {
+        for (package_json, lib) in [
+            (
+                json!({ "dependencies": { "x": &spec } }),
+                json!({ "name": "lib" }),
+            ),
+            (
+                json!({ "dependencies": { "lib": "file:./lib" } }),
+                json!({ "name": "lib", "dependencies": { "x": &spec } }),
+            ),
+        ] {
+            project.write_file("package.json", &package_json.to_string());
+            project.write_file("lib/package.json", &lib.to_string());
+
+            project
+                .craft()
+                .env("GIT_ALLOW_PROTOCOL", "ext:fd:file:ssh")
+                .arg("install")
+                .assert()
+                .failure()
+                .stderr(predicates::str::contains("invalid git dependency"));
+
+            assert!(!marker.exists(), "{spec}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_locked_commit_that_is_not_one() {
+    let registry = MockRegistry::start();
+    let (project, url) = project_in_a_repository(&registry);
+    let marker = project.path().join("marker");
+    project.write_file(
+        "package.json",
+        &json!({ "dependencies": { "git-lib": format!("git+{url}#v1.0.0") } }).to_string(),
+    );
+    project.craft().arg("install").assert().success();
+    let mut lockfile: serde_json::Value =
+        serde_json::from_str(&project.read_file("craft.lock")).expect("valid lockfile");
+    let packages = lockfile["packages"].as_object_mut().expect("packages");
+    for package in packages.values_mut() {
+        package["resolution"]["commit"] =
+            json!(format!("--upload-pack=touch {};", marker.display()));
+    }
+    project.write_file("craft.lock", &lockfile.to_string());
+
+    for command in ["install", "ci"] {
+        project
+            .craft()
+            .arg(command)
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("is not a commit"));
+
+        assert!(!marker.exists());
+    }
+}
+
+/// Git sets these variables for the hooks it runs, so an install started from one inherits them.
+#[test]
+fn leaves_the_repository_of_a_surrounding_git_hook_alone() {
+    let registry = MockRegistry::start();
+    let project = Project::new(&registry, json!({}));
+    let url = git_repository(&project);
+    project.write_file(
+        "package.json",
+        &json!({ "dependencies": { "git-lib": format!("git+{url}#v1.0.0") } }).to_string(),
+    );
+    let repository = project.path().join("hooked");
+    project.write_file("hooked/notes.txt", "mine");
+    git(
+        &repository,
+        &["init", "--quiet", "--initial-branch", "main"],
+    );
+    commit_all(&repository, "initial");
+    let git_dir = repository.join(".git");
+    let state = || {
+        let read = |file: &str| std::fs::read(git_dir.join(file)).expect("read git file");
+        (read("HEAD"), read("index"), file_names(&repository))
+    };
+    let state_before = state();
+
+    project
+        .craft()
+        .env("GIT_DIR", &git_dir)
+        .env("GIT_WORK_TREE", &repository)
+        .env("GIT_INDEX_FILE", git_dir.join("index"))
+        .arg("install")
+        .assert()
+        .success();
+
+    assert_eq!(state(), state_before);
+    assert_eq!(project.read_file("hooked/notes.txt"), "mine");
+    assert_eq!(project.required_version("git-lib"), Ok("1.0.0".to_string()));
+}
+
+fn file_names(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .expect("read directory")
+        .map(|entry| entry.expect("read entry").file_name())
+        .collect();
+    names.sort();
+    names
+}
+
 /// A repository with `v1.0.0` (lightweight tag), `v1.1.0` (annotated tag) and an untagged
 /// `2.0.0-dev` commit on `main`, returned as a `file://` URL.
 fn git_repository(project: &Project) -> String {
@@ -371,6 +503,9 @@ fn git(repository: &std::path::Path, args: &[&str]) {
         .args(args)
         .current_dir(repository)
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .status()
         .expect("git is required to run the e2e tests");
     assert!(status.success(), "git {args:?} failed");

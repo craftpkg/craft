@@ -6,7 +6,7 @@ use network::{Integrity, Network};
 use package::{PackageJson, PlatformConstraints};
 use tarball::gzip::unzip;
 
-use crate::git::{GitSpec, checkout, resolve_commit};
+use crate::git::{GitSpec, checkout, is_commit, resolve_commit};
 use crate::resolved_artifact::{git_package_dir, short_hash};
 use crate::{ArtifactSource, ResolvedArtifact};
 
@@ -113,10 +113,16 @@ pub(crate) async fn resolve_git(
     locked_commit: Option<&str>,
 ) -> Result<ResolvedArtifact> {
     let git_spec = GitSpec::parse(spec).ok_or_else(|| anyhow!("invalid git dependency: {spec}"))?;
+    git_spec
+        .check()
+        .with_context(|| format!("invalid git dependency: {spec}"))?;
     let sha = match locked_commit {
         Some(commit) => commit.to_string(),
         None => resolve_commit(&git_spec).await?,
     };
+    if !is_commit(&sha) {
+        bail!("{sha}, for {spec}, is not a commit");
+    }
     let package_dir = git_package_dir(context, &git_spec.clone_url, &sha);
 
     if !package_dir.exists() {
