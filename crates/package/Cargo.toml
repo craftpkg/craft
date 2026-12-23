@@ -10,6 +10,7 @@ workspace = true
 fsutil = { path = "../fsutil" }
 anyhow = "1.0"
 contract = { path = "../contract" }
+globset = "0.4"
 node-semver = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }

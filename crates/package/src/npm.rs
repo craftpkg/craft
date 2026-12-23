@@ -85,6 +85,11 @@ impl PackageJson {
         .collect()
     }
 
+    /// The globs of a `workspaces` field, making this a workspace root; `None` without one.
+    pub fn workspace_patterns(&self) -> Option<Vec<String>> {
+        crate::workspace::patterns_from_field(self.other.get("workspaces")?)
+    }
+
     /// `optionalDependencies`, read loosely like peers. npm installs these in place of a
     /// `dependencies` entry of the same name.
     pub fn optional_dependencies(&self) -> Vec<(String, String)> {

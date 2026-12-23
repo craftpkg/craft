@@ -152,6 +152,16 @@ impl VersionRequirement {
 
         is_valid_tag(spec).then(|| Self::Tag(spec.to_string()))
     }
+
+    /// Whether `version` meets the requirement. A dist-tag names a registry version, so it
+    /// never matches a version on its own.
+    pub fn matches(&self, version: &Version) -> bool {
+        match self {
+            Self::Exact(exact) => exact == version,
+            Self::Range(range) => range.satisfies(version),
+            Self::Tag(_) => false,
+        }
+    }
 }
 
 impl Display for VersionRequirement {

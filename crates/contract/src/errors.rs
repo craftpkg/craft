@@ -56,6 +56,19 @@ pub enum ContextError {
 }
 
 #[derive(Error, Debug)]
+pub enum WorkspaceError {
+    #[error("invalid workspaces pattern \"{pattern}\": {reason}")]
+    InvalidPattern { pattern: String, reason: String },
+
+    #[error("two workspace packages are named {name}: {first} and {second}")]
+    DuplicateName {
+        name: String,
+        first: String,
+        second: String,
+    },
+}
+
+#[derive(Error, Debug)]
 pub enum SpecError {
     #[error("invalid dependency spec: {dependency}")]
     Invalid { dependency: String },

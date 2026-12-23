@@ -9,6 +9,28 @@ use crate::{ContextError, Result};
 use crate::{HostPlatform, RegistryConfig};
 use progress::Reporter;
 
+/// Where a command runs: the directory craft was started in, the package it acts on, and the
+/// workspace that package belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    pub invocation_dir: PathBuf,
+    /// The nearest directory with a `package.json`, else the invocation directory.
+    pub project: PathBuf,
+    /// The workspace root whose `workspaces` globs include the project, else the project.
+    pub root: PathBuf,
+}
+
+impl Location {
+    /// A project outside any workspace, started from its own directory.
+    pub fn standalone(dir: PathBuf) -> Self {
+        Self {
+            invocation_dir: dir.clone(),
+            project: dir.clone(),
+            root: dir,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Context {
     pub cwd: PathBuf,

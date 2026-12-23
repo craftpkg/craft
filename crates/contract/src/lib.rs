@@ -9,10 +9,10 @@ mod platform;
 pub use actor::Actor;
 pub use anyhow::Result;
 pub use constants::{CRAFT_HOME, CRAFT_REGISTRY, CRAFT_VERSION, DEFAULT_REGISTRY};
-pub use context::Context;
+pub use context::{Context, Location};
 pub use errors::{
     ContextError, IntegrityError, LockfileError, NetworkError, PackageError, PipelineError,
-    PlatformError, RegistryError, ScriptError, SpecError, TarballError,
+    PlatformError, RegistryError, ScriptError, SpecError, TarballError, WorkspaceError,
 };
 pub use npmrc::{Credentials, NetworkMode, RegistryConfig};
 pub use pipeline::Pipeline;
