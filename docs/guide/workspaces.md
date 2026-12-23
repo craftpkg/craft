@@ -198,9 +198,9 @@ A few things to know:
 
 ### Bins that are built
 
-A member's bin is linked even before its file exists. If the member builds it in `prepare`, craft makes it executable. If you build it later with `craft run build`, and the build doesn't set the executable bit, running it fails with `Permission denied`. Run `craft ci`, or have the build run `chmod +x`.
+A member's bin is linked even before its file exists. If the member builds it in `prepare`, craft makes it executable. If you build it later with `craft run build`, and the build doesn't set the executable bit, running it fails with `<bin> isn't executable`. Run `craft ci`, or have the build run `chmod +x`.
 
-`craft install` doesn't notice a `bin` you add to or rename in a member's `package.json`. Run `craft ci` to link it.
+After you change a member's `bin`, `craft install` updates the links in the packages that depend on it. It doesn't notice a file you add to a `directories.bin` folder; run `craft ci` for that.
 
 ## Production and peers
 

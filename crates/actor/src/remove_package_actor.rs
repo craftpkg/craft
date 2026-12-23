@@ -48,6 +48,7 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
         let lockfile = Lockfile::load(&self.context.root).await?;
         let policy = script_policy(active.root_manifest()?, false);
         let mode = InstallMode {
+            workspace: &active.workspace,
             policy: &policy,
             production: false,
             kept_dev: Vec::new(),
@@ -108,8 +109,7 @@ impl RemovePackageActor {
     ) -> bool {
         let is_lockfile_current = lock_differences(lockfile, &active.workspace)
             .is_ok_and(|differences| differences.is_empty());
-        is_lockfile_current
-            && is_marked_installed(&self.context, lockfile, &active.workspace, mode).await
+        is_lockfile_current && is_marked_installed(&self.context, lockfile, mode).await
     }
 
     /// Drops the packages from every section. Returns whether any was listed.

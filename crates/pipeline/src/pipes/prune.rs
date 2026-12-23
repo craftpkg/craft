@@ -171,8 +171,8 @@ async fn remove_dangling_links(dir: &Path) -> io::Result<Vec<String>> {
     Ok(removed)
 }
 
-/// Removes bins whose file no longer exists, except those that packages linked in place, such as
-/// workspace packages, still declare: they may just not be built yet.
+/// Removes bins whose file no longer exists. Those of packages linked in place, such as workspace
+/// packages, stay exactly as long as they are declared: a missing file may just not be built yet.
 async fn remove_dangling_bins(node_modules: &Path, virtual_store: &Path) -> io::Result<()> {
     let bin_dir = node_modules.join(".bin");
     if bin_dir.is_symlink() {
@@ -181,9 +181,9 @@ async fn remove_dangling_bins(node_modules: &Path, virtual_store: &Path) -> io::
     for name in fsutil::bin_names(&bin_dir).await? {
         let link = bin_dir.join(&name);
         let is_kept = match fsutil::bin_target(&link).await {
-            Some(target) => {
-                target.exists() || is_unbuilt(&name, &target, node_modules, virtual_store).await
-            }
+            Some(target) => is_declared_in_place(&name, &target, node_modules, virtual_store)
+                .await
+                .unwrap_or_else(|| target.exists()),
             None => false,
         };
         if !is_kept {
@@ -193,40 +193,38 @@ async fn remove_dangling_bins(node_modules: &Path, virtual_store: &Path) -> io::
     Ok(())
 }
 
-/// Whether the package `bin_target` is in, as linked in `node_modules`, is outside the virtual store
-/// and declares that bin.
-async fn is_unbuilt(
+/// Whether the package `bin_target` is in, as linked in `node_modules`, declares that bin. `None` when
+/// that package is in the virtual store or can't be read.
+async fn is_declared_in_place(
     bin_name: &str,
     bin_target: &Path,
     node_modules: &Path,
     virtual_store: &Path,
-) -> bool {
-    let Ok(inside) = bin_target.strip_prefix(node_modules) else {
-        return false;
-    };
+) -> Option<bool> {
+    let inside = bin_target.strip_prefix(node_modules).ok()?;
     let is_scoped = inside.to_string_lossy().starts_with('@');
     let name_length = if is_scoped { 2 } else { 1 };
     let package_name: PathBuf = inside.components().take(name_length).collect();
-    let Ok(package_dir) = fs::canonicalize(node_modules.join(&package_name)).await else {
-        return false;
-    };
+    let package_dir = fs::canonicalize(node_modules.join(&package_name))
+        .await
+        .ok()?;
     let is_in_store = fs::canonicalize(virtual_store)
         .await
         .is_ok_and(|store| package_dir.starts_with(store));
     if is_in_store {
-        return false;
+        return None;
     }
 
-    let Ok(manifest) = PackageJson::from_file(&package_dir.join("package.json")).await else {
-        return false;
-    };
+    let manifest = PackageJson::from_file(&package_dir.join("package.json"))
+        .await
+        .ok()?;
     let linked_name = package_name.to_string_lossy();
     let name = manifest.name.as_deref().unwrap_or(&linked_name);
     let declared = package_bins(name, &manifest, &package_dir);
     let bin_file = bin_target
         .strip_prefix(node_modules.join(&package_name))
-        .ok();
-    declared.get(bin_name).map(PathBuf::as_path) == bin_file && bin_file.is_some()
+        .ok()?;
+    Some(declared.get(bin_name).map(PathBuf::as_path) == Some(bin_file))
 }
 
 async fn remove_empty_scopes(dir: &Path) -> io::Result<()> {

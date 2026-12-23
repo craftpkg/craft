@@ -21,7 +21,7 @@ pub struct InstallActor {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct InstallOptions {
-    /// Install exactly what craft.lock records, failing if it is missing or out of date.
+    /// Install from craft.lock without changing it, failing if it is missing or out of date.
     pub frozen_lockfile: bool,
     /// Start from an empty `node_modules`, as `craft ci` does.
     pub clean: bool,
@@ -52,6 +52,7 @@ impl Actor<InstallOptions> for InstallActor {
             Vec::new()
         };
         let mode = InstallMode {
+            workspace,
             policy: &policy,
             production: self.options.production,
             kept_dev,
@@ -71,7 +72,7 @@ impl Actor<InstallOptions> for InstallActor {
             remove_node_modules(&active.node_modules_dirs()).await?;
         }
         if let Some(lockfile) = matching_lockfile
-            && is_up_to_date(&self.context, lockfile, workspace, &mode).await
+            && is_up_to_date(&self.context, lockfile, &mode).await
         {
             self.context.reporter.line("Already up to date");
             return Ok(());

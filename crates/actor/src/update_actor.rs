@@ -131,6 +131,7 @@ impl Actor<UpdatePayload> for UpdateActor {
         }
 
         let mode = InstallMode {
+            workspace: &active.workspace,
             policy: &policy,
             production: false,
             kept_dev: Vec::new(),

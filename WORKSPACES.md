@@ -515,8 +515,7 @@ registry's `requested_paths`), and the graph has three importers.
 > Done: one virtual store at the root, relative links to members, and a `node_modules` and `.bin` per member. Bins of
 > members are linked before they are built and made executable after the member's scripts ran. The real-world test
 > `a_vite_app_builds_with_a_workspace_library` builds a Vite app with a React library.
-> **Known limits:** a bin built outside an install needs its own executable bit, and a `bin` added to a member's
-> `package.json` isn't linked while `craft install` finds nothing else to do.
+> **Known limit:** a bin built outside an install needs its own executable bit.
 
 **Today:** `LinkerPipe` is bound to one `node_modules` (`crates/pipeline/src/pipes/linker_pipe.rs`): one
 `VirtualStore`, root links, root bins, one prune root set.

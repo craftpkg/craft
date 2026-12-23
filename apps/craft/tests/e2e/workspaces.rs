@@ -1349,15 +1349,116 @@ fn drops_an_unbuilt_bin_the_member_no_longer_declares() {
     );
     project.craft().arg("install").assert().success();
     project.write_file("packages/ui/package.json", &ui("new").to_string());
-    std::fs::remove_file(project.path().join("node_modules/.craft/state"))
-        .expect("make the next install do its work again");
 
     project.craft().arg("install").assert().success();
 
-    let bins = block_on(fsutil::bin_names(
-        &project.path().join("apps/web/node_modules/.bin"),
-    ));
-    assert_eq!(bins.expect("bins are readable"), ["new"]);
+    assert_eq!(bins_of_web(&project), ["new"]);
+}
+
+#[test]
+fn installs_again_when_a_linked_members_bins_change() {
+    let registry = MockRegistry::start();
+    let project = Project::workspace(
+        &registry,
+        json!({ "name": "repo", "workspaces": ["apps/*", "packages/*"] }),
+        &[
+            ("packages/ui", json!({ "name": "ui" })),
+            (
+                "apps/web",
+                json!({ "name": "web", "dependencies": { "ui": "workspace:../../packages/ui" } }),
+            ),
+        ],
+    );
+    for file in ["cli.js", "scripts/lint", "tools/deploy"] {
+        write_executable(&project, &format!("packages/ui/{file}"), "ran");
+    }
+    let is_up_to_date = contains("Already up to date");
+    let install = || project.craft().arg("install").assert().success();
+    install();
+
+    for (manifest, bins) in [
+        (json!({ "name": "ui", "bin": { "old": "cli.js" } }), "old"),
+        (json!({ "name": "ui", "bin": { "new": "cli.js" } }), "new"),
+        (json!({ "name": "ui", "bin": "cli.js" }), "ui"),
+        (json!({ "name": "kit", "bin": "cli.js" }), "kit"),
+        (
+            json!({ "name": "kit", "directories": { "bin": "scripts" } }),
+            "lint",
+        ),
+        (
+            json!({ "name": "kit", "directories": { "bin": "tools" } }),
+            "deploy",
+        ),
+    ] {
+        project.write_file("packages/ui/package.json", &manifest.to_string());
+
+        install().stdout(is_up_to_date.clone().not());
+
+        assert_eq!(bins_of_web(&project), [bins], "{manifest}");
+        install().stdout(is_up_to_date.clone());
+    }
+}
+
+#[test]
+fn a_bin_of_a_member_nothing_links_to_needs_no_install() {
+    let registry = MockRegistry::start();
+    let project = Project::workspace(
+        &registry,
+        json!({ "name": "repo", "workspaces": ["apps/*"] }),
+        &[("apps/web", json!({ "name": "web" }))],
+    );
+    project.craft().arg("install").assert().success();
+    project.write_file(
+        "apps/web/package.json",
+        &json!({ "name": "web", "bin": "cli.js" }).to_string(),
+    );
+
+    project
+        .craft()
+        .arg("install")
+        .assert()
+        .success()
+        .stdout(contains("Already up to date"));
+}
+
+#[cfg(unix)]
+#[test]
+fn says_how_to_run_a_bin_that_is_not_executable() {
+    let registry = MockRegistry::start();
+    let project = Project::workspace(
+        &registry,
+        json!({ "name": "repo", "workspaces": ["apps/*", "packages/*"] }),
+        &[
+            ("packages/ui", json!({ "name": "ui", "bin": "dist/cli.js" })),
+            (
+                "apps/web",
+                json!({ "name": "web", "dependencies": { "ui": "workspace:*" } }),
+            ),
+        ],
+    );
+    project.craft().arg("install").assert().success();
+    project.write_file("packages/ui/dist/cli.js", "#!/usr/bin/env node\n");
+    let file = project.path().join("packages/ui/dist/cli.js");
+    set_mode(&file, 0o644);
+    let file = file.canonicalize().expect("the bin was built");
+
+    for args in [&["ui"][..], &["exec", "ui"]] {
+        project
+            .craft_in("apps/web")
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(format!(
+                "error: ui isn't executable; run \"chmod +x {}\" or let the package's build set it\n",
+                file.display()
+            ));
+    }
+}
+
+/// The names in `apps/web/node_modules/.bin`.
+fn bins_of_web(project: &Project) -> Vec<String> {
+    let bin_dir = project.path().join("apps/web/node_modules/.bin");
+    block_on(fsutil::bin_names(&bin_dir)).expect("bins are readable")
 }
 
 fn manifest_with(name: &str, dependencies: Value) -> Value {

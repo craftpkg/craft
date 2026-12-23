@@ -11,7 +11,7 @@ mod prune;
 mod real_paths;
 mod virtual_store;
 
-pub use bins::package_bins;
+pub use bins::{declared_bins, package_bins};
 pub use install_pipe::{ImporterRequest, InstallPipe};
 pub use lifecycle::{
     LifecyclePipe, LifecycleReport, ScriptPolicy, run_member_scripts, run_project_scripts,

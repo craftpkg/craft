@@ -6,7 +6,10 @@ use node_semver::Version;
 use package::{
     DependencySection, InstallPackage, LockUse, ProjectManifest, Workspace, WorkspacePackage,
 };
-use pipeline::{INSTALLED_STATE, ScriptPolicy, Specifiers, VIRTUAL_STORE_DIR, lockfile_from_graph};
+use pipeline::{
+    INSTALLED_STATE, ScriptPolicy, Specifiers, VIRTUAL_STORE_DIR, declared_bins,
+    lockfile_from_graph,
+};
 use resolver::ResolutionGraph;
 
 use crate::active_workspace::installed_dependencies;
@@ -28,8 +31,9 @@ pub(crate) fn locked_importer<'a>(
 }
 
 /// Besides the lockfile, what decides whether `node_modules` is current: which install scripts
-/// may run, and which dev dependencies were left out.
+/// may run, which dev dependencies were left out, and which bins linked members have.
 pub(crate) struct InstallMode<'a> {
+    pub workspace: &'a Workspace,
     pub policy: &'a ScriptPolicy,
     pub production: bool,
     /// What a production install keeps although it is a dev dependency, as `<member>: <name>`.
@@ -105,11 +109,30 @@ fn installed_state(lockfile: &Lockfile, mode: &InstallMode<'_>) -> Result<String
         .iter()
         .map(|dependency| format!("keep: {dependency}\n"))
         .collect();
+    let bins = linked_member_bins(lockfile, mode.workspace);
     Ok(format!(
-        "{}{}\n{omitted}{kept}",
+        "{}{}\n{omitted}{kept}{bins}",
         lockfile.render()?,
         mode.policy.describe()
     ))
+}
+
+/// The bins of every package another one links to, whose changes craft.lock doesn't show.
+fn linked_member_bins(lockfile: &Lockfile, workspace: &Workspace) -> String {
+    let linked: BTreeSet<&str> = lockfile
+        .importers
+        .values()
+        .flat_map(all_sections)
+        .flat_map(BTreeMap::values)
+        .filter_map(LockedDependency::local_dir)
+        .collect();
+    linked
+        .into_iter()
+        .filter_map(|dir| {
+            let bins = declared_bins(&workspace.packages.get(dir)?.manifest)?;
+            Some(format!("bins: {dir} {bins}\n"))
+        })
+        .collect()
 }
 
 /// `package` as one of `importer`'s own dependencies, answered by the lockfile as [`lock_use`]
@@ -150,14 +173,13 @@ fn lock_use(lockfile: Option<&Lockfile>, importer: &str, package: &InstallPackag
 pub(crate) async fn is_up_to_date(
     context: &Context,
     lockfile: &Lockfile,
-    workspace: &Workspace,
     mode: &InstallMode<'_>,
 ) -> bool {
     let has_directories = lockfile
         .packages
         .values()
         .any(|package| matches!(package.resolution, LockedSource::Directory { .. }));
-    !has_directories && is_marked_installed(context, lockfile, workspace, mode).await
+    !has_directories && is_marked_installed(context, lockfile, mode).await
 }
 
 /// True when `node_modules` was last laid out from `lockfile`, and no package has lost its own
@@ -165,10 +187,9 @@ pub(crate) async fn is_up_to_date(
 pub(crate) async fn is_marked_installed(
     context: &Context,
     lockfile: &Lockfile,
-    workspace: &Workspace,
     mode: &InstallMode<'_>,
 ) -> bool {
-    if !has_every_node_modules(workspace, mode.production) {
+    if !has_every_node_modules(mode.workspace, mode.production) {
         return false;
     }
 
@@ -336,15 +357,18 @@ fn entries_in_any_section<'a>(
     importer: &'a Importer,
     package: &InstallPackage,
 ) -> impl Iterator<Item = &'a LockedDependency> {
-    let sections = [
-        &importer.dependencies,
-        &importer.dev_dependencies,
-        &importer.optional_dependencies,
-    ];
-    sections
+    all_sections(importer)
         .into_iter()
         .filter_map(|section| section.get(&package.name))
         .filter(|entry| Some(&entry.specifier) == package.version.as_ref())
+}
+
+fn all_sections(importer: &Importer) -> [&BTreeMap<String, LockedDependency>; 3] {
+    [
+        &importer.dependencies,
+        &importer.dev_dependencies,
+        &importer.optional_dependencies,
+    ]
 }
 
 /// The package key an entry pins to: none for a local link, or when the package itself is
@@ -462,6 +486,42 @@ mod tests {
                 LockUse::Fresh
             );
         }
+    }
+
+    #[test]
+    fn test_the_installed_state_has_the_bins_of_linked_members_only() {
+        let state = |member: &str| {
+            let root = tempfile::tempdir().unwrap();
+            let ui = r#"{ "name": "react", "bin": "cli.js" }"#;
+            for (dir, manifest) in [
+                (".", r#"{ "workspaces": ["packages/*"], "bin": "root.js" }"#),
+                ("packages/ui", ui),
+            ] {
+                std::fs::create_dir_all(root.path().join(dir)).unwrap();
+                std::fs::write(root.path().join(dir).join("package.json"), manifest).unwrap();
+            }
+            let workspace = Workspace::discover(root.path()).unwrap();
+            let policy = ScriptPolicy {
+                ignore_scripts: false,
+                trusted: Default::default(),
+            };
+            let mode = InstallMode {
+                workspace: &workspace,
+                policy: &policy,
+                production: false,
+                kept_dev: Vec::new(),
+            };
+            let lockfile = lockfile(&[(".", "*", member)]);
+            let without_bins = format!("{}{}\n", lockfile.render().unwrap(), policy.describe());
+            let state = installed_state(&lockfile, &mode).unwrap();
+            state.strip_prefix(&without_bins).unwrap().to_string()
+        };
+
+        assert_eq!(
+            state("workspace:packages/ui"),
+            "bins: packages/ui [\"react\",\"cli.js\"]\n"
+        );
+        assert_eq!(state("react@19.1.0"), "");
     }
 
     #[cfg(unix)]

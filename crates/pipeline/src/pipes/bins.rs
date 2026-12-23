@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use package::{PackageBin, PackageJson};
+use serde_json::json;
 
 /// The bins a package declares, normalized the way npm does: each name is reduced to its last
 /// path segment (`@scope/tool` → `tool`, `../../x` → `x`) and each target is kept inside the
@@ -26,14 +27,19 @@ pub fn package_bins(
         .collect()
 }
 
+/// What [`package_bins`] reads from a manifest, as one line of text that only changes when that does.
+/// `None` when the manifest declares no bins.
+pub fn declared_bins(manifest: &PackageJson) -> Option<String> {
+    let declared = match &manifest.bin {
+        Some(PackageBin::String(target)) => json!([manifest.name, target]),
+        Some(PackageBin::Map(bins)) => json!(bins.iter().collect::<BTreeMap<_, _>>()),
+        None => json!({ "directories": { "bin": bin_directory(manifest)? } }),
+    };
+    Some(declared.to_string())
+}
+
 fn directory_bins(manifest: &PackageJson, package_dir: &Path) -> BTreeMap<String, PathBuf> {
-    let Some(bin_dir) = manifest
-        .other
-        .get("directories")
-        .and_then(|directories| directories.get("bin"))
-        .and_then(|bin_dir| bin_dir.as_str())
-        .and_then(contained_path)
-    else {
+    let Some(bin_dir) = bin_directory(manifest).and_then(contained_path) else {
         return BTreeMap::new();
     };
 
@@ -46,6 +52,10 @@ fn directory_bins(manifest: &PackageJson, package_dir: &Path) -> BTreeMap<String
             Some((name, file))
         })
         .collect()
+}
+
+fn bin_directory(manifest: &PackageJson) -> Option<&str> {
+    manifest.other.get("directories")?.get("bin")?.as_str()
 }
 
 /// Files under `package_dir/relative_dir`, as paths relative to `package_dir`.
@@ -166,5 +176,26 @@ mod tests {
             Path::new("/unused"),
         );
         assert_eq!(bins.keys().collect::<Vec<_>>(), ["tool"]);
+    }
+
+    #[test]
+    fn test_declared_bins_name_only_what_decides_the_links() {
+        for (declared, expected) in [
+            (json!({ "name": "ui", "version": "1.0.0" }), None),
+            (
+                json!({ "name": "ui", "version": "1.0.0", "bin": "cli.js" }),
+                Some(r#"["ui","cli.js"]"#),
+            ),
+            (
+                json!({ "name": "ui", "bin": { "c": "3", "a": "1", "d": "4", "b": "2" } }),
+                Some(r#"{"a":"1","b":"2","c":"3","d":"4"}"#),
+            ),
+            (
+                json!({ "name": "ui", "directories": { "bin": "scripts", "doc": "docs" } }),
+                Some(r#"{"directories":{"bin":"scripts"}}"#),
+            ),
+        ] {
+            assert_eq!(declared_bins(&manifest(declared)).as_deref(), expected);
+        }
     }
 }
