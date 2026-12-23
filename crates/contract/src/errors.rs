@@ -168,6 +168,12 @@ pub enum PackageError {
 
     #[error("package.json must contain a JSON object")]
     NotAnObject,
+
+    #[error("invalid package name \"{name}\"")]
+    InvalidName { name: String },
+
+    #[error("invalid package name \"{name}\" in the dependencies of {listed_by}")]
+    InvalidDependencyName { name: String, listed_by: String },
 }
 
 #[derive(Error, Debug)]

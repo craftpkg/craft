@@ -5,8 +5,8 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use contract::{Context, Pipeline, Result};
 use futures::stream::{self, StreamExt};
-use lockfile::Lockfile;
-use package::{DependencySpec, InstallPackage, PackageJson};
+use lockfile::{Lockfile, ROOT_IMPORTER};
+use package::{DependencySpec, InstallPackage, PackageJson, is_invalid_name, validate_name};
 use resolver::{
     ArtifactSource, DependencyKind, Edge, EdgeTarget, GraphImporter, NodeId, PeerDependency,
     ResolutionGraph, ResolvedArtifact, ResolvedNode, Resolver,
@@ -105,6 +105,11 @@ impl InstallPipe {
             .resolve(package)
             .await
             .with_context(|| failure_message(package, ancestry))?;
+        let is_link = matches!(artifact.source, ArtifactSource::Link { .. });
+        let is_named_after_itself = package.version.is_none();
+        if !is_link || is_named_after_itself {
+            validate_name(&artifact.name).with_context(|| failure_message(package, ancestry))?;
+        }
         let node_id = artifact.node_id();
         *resolved = Some(node_id.clone());
         // Released before recursing so cyclic dependencies find this node instead of waiting on it.
@@ -131,11 +136,14 @@ impl InstallPipe {
             .fetch(artifact)
             .await
             .with_context(|| failure_message(package, ancestry))?;
+        if let Some(manifest) = artifact.package.as_ref().filter(|_| !is_link) {
+            manifest.validate_dependency_names(node_id.as_str())?;
+        }
         let ancestry = [ancestry, std::slice::from_ref(&node_id)].concat();
         let dependencies = self.resolve_dependencies(&artifact, &ancestry).await?;
         let peers = self
             .resolve_peer_candidates(&artifact, &dependencies, &ancestry)
-            .await;
+            .await?;
 
         let node = ResolvedNode {
             artifact,
@@ -148,20 +156,20 @@ impl InstallPipe {
 
     /// Records the package's peers and resolves each required one on its own, so it can be
     /// installed when nothing above the package provides it. A peer the package also lists as a
-    /// dependency is just that dependency. A candidate that fails to resolve is not an error:
-    /// the peer is usually provided.
+    /// dependency is just that dependency. A candidate that fails to resolve is not an error,
+    /// invalid names aside: the peer is usually provided.
     async fn resolve_peer_candidates(
         &self,
         artifact: &ResolvedArtifact,
         dependencies: &[Edge],
         ancestry: &[NodeId],
-    ) -> Vec<PeerDependency> {
+    ) -> Result<Vec<PeerDependency>> {
         let Some(manifest) = &artifact.package else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let is_link = matches!(artifact.source, ArtifactSource::Link { .. });
         if is_link {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         let declared = manifest
@@ -176,6 +184,7 @@ impl InstallPipe {
                     InstallPackage::new(peer.name.clone(), Some(peer.range.clone()), false);
                 match self.resolve_package(&package, ancestry).await {
                     Ok(node_id) => Some(node_id),
+                    Err(error) if is_invalid_name(&error) => return Err(error),
                     Err(error) => {
                         debug::warning!(
                             "Peer {} of {} not resolvable: {error:#}",
@@ -186,17 +195,18 @@ impl InstallPipe {
                     }
                 }
             };
-            PeerDependency {
+            Ok(PeerDependency {
                 name: peer.name,
                 range: peer.range,
                 optional: peer.optional,
                 candidate,
-            }
+            })
         });
-        stream::iter(resolved)
+        let peers: Vec<Result<PeerDependency>> = stream::iter(resolved)
             .buffered(DEPENDENCY_CONCURRENCY)
             .collect()
-            .await
+            .await;
+        all_resolved(peers)
     }
 
     async fn record(&self, node_id: NodeId, node: ResolvedNode) {
@@ -267,6 +277,7 @@ impl InstallPipe {
                     .with_base_dir(base_dir.clone());
                 let target = match self.resolve_package(&package, ancestry).await {
                     Ok(target) => target,
+                    Err(error) if is_invalid_name(&error) => return Err(error),
                     Err(error) if kind == DependencyKind::Optional => {
                         self.context.reporter.warn(format!(
                             "skipping optional dependency {package} of {}: {error:#}",
@@ -287,12 +298,7 @@ impl InstallPipe {
             .collect()
             .await;
 
-        let mut edges: Vec<Edge> = results
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect();
+        let mut edges: Vec<Edge> = all_resolved(results)?.into_iter().flatten().collect();
         edges.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(edges)
     }
@@ -302,6 +308,7 @@ impl Pipeline<ResolutionGraph> for InstallPipe {
     async fn run(&self) -> Result<ResolutionGraph> {
         for importer in &self.importers {
             debug::trace!("Installing for {}: {:?}", importer.id, importer.packages);
+            validate_names(importer)?;
         }
 
         // Clone packages to avoid lifetime issues with async closures
@@ -329,6 +336,7 @@ impl Pipeline<ResolutionGraph> for InstallPipe {
             .map(|(importer_id, package)| async move {
                 let target = match self.resolve_package(&package, &[]).await {
                     Ok(target) => target,
+                    Err(error) if is_invalid_name(&error) => return Err(error),
                     Err(error) if package.is_optional => {
                         self.context
                             .reporter
@@ -356,7 +364,7 @@ impl Pipeline<ResolutionGraph> for InstallPipe {
             .collect()
             .await;
 
-        let edges = results.into_iter().collect::<Result<Vec<_>>>()?;
+        let edges = all_resolved(results)?;
         let nodes = self.nodes.lock().await.clone();
         let mut dependencies: HashMap<String, Vec<Edge>> = HashMap::new();
         for (importer_id, mut edge) in edges.into_iter().flatten() {
@@ -382,6 +390,32 @@ impl Pipeline<ResolutionGraph> for InstallPipe {
         }
         Ok(resolved.graph)
     }
+}
+
+fn validate_names(importer: &ImporterRequest) -> Result<()> {
+    let listed_by = match importer.id.as_str() {
+        ROOT_IMPORTER => "package.json".to_string(),
+        id => format!("{id}/package.json"),
+    };
+    importer.manifest.validate_dependency_names(&listed_by)?;
+    for package in &importer.packages {
+        package.validate_name(&listed_by)?;
+    }
+    Ok(())
+}
+
+/// Every result, or an error. An invalid name is reported ahead of any other failure, which could
+/// otherwise pass for a reason to skip an optional package.
+fn all_resolved<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
+    let (resolved, mut errors): (Vec<_>, Vec<_>) =
+        results.into_iter().partition(|result| result.is_ok());
+    let invalid_name = errors
+        .iter()
+        .position(|error| error.as_ref().is_err_and(is_invalid_name));
+    if let Some(position) = invalid_name {
+        errors.swap(0, position);
+    }
+    errors.into_iter().take(1).chain(resolved).collect()
 }
 
 fn failure_message(package: &InstallPackage, ancestry: &[NodeId]) -> String {

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path};
 use tokio::fs;
 
+use crate::package_name::validate_dependency;
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PackageJson {
@@ -137,6 +139,21 @@ impl PackageJson {
             .collect();
         specs.sort_by(|a, b| a.name.cmp(&b.name));
         specs
+    }
+
+    /// Checks the name of everything installed for this package: its dependencies, optional ones
+    /// and peers.
+    pub fn validate_dependency_names(&self, listed_by: &str) -> Result<()> {
+        for (name, spec) in self.dependencies.iter().flatten() {
+            validate_dependency(name, Some(spec), listed_by)?;
+        }
+        for (name, spec) in self.optional_dependencies() {
+            validate_dependency(&name, Some(&spec), listed_by)?;
+        }
+        for peer in self.peer_dependencies() {
+            validate_dependency(&peer.name, Some(&peer.range), listed_by)?;
+        }
+        Ok(())
     }
 
     pub async fn from_file(package_json_path: &Path) -> Result<Self> {

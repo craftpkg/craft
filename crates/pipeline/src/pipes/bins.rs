@@ -6,7 +6,7 @@ use package::{PackageBin, PackageJson};
 /// The bins a package declares, normalized the way npm does: each name is reduced to its last
 /// path segment (`@scope/tool` → `tool`, `../../x` → `x`) and each target is kept inside the
 /// package. Without a `bin` field, every file under `directories.bin` becomes a bin.
-pub(crate) fn package_bins(
+pub fn package_bins(
     package_name: &str,
     manifest: &PackageJson,
     package_dir: &Path,

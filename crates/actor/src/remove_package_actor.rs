@@ -2,7 +2,7 @@ use std::path::Path;
 
 use contract::{Actor, Context, Result};
 use lockfile::{Lockfile, ROOT_IMPORTER};
-use package::{DependencySection, PackageJson, ProjectManifest};
+use package::{DependencySection, PackageJson, ProjectManifest, validate_name};
 use pipeline::prune_node_modules;
 
 use crate::lock_state::{InstallMode, mark_installed};
@@ -25,6 +25,9 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
     }
 
     async fn run(&self) -> Result<()> {
+        for name in &self.payload.packages {
+            validate_name(name)?;
+        }
         let node_modules = self.context.project_node_modules();
 
         for package_name in &self.payload.packages {

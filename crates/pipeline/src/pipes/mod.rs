@@ -9,6 +9,7 @@ mod peers;
 mod prune;
 mod virtual_store;
 
+pub use bins::package_bins;
 pub use install_pipe::{ImporterRequest, InstallPipe};
 pub use lifecycle::{LifecyclePipe, LifecycleReport, ScriptPolicy, run_project_scripts};
 pub use linker_pipe::LinkerPipe;

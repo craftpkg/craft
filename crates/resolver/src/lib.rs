@@ -15,5 +15,5 @@ pub use graph::{
 };
 pub use locked::LockPreferences;
 pub use npm::NpmResolver;
-pub use resolved_artifact::{ArtifactSource, ResolvedArtifact, short_hash};
+pub use resolved_artifact::{ArtifactSource, ResolvedArtifact, path_segment, short_hash};
 pub use resolver::Resolver;

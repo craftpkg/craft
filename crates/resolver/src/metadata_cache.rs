@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use network::Validators;
 use serde::{Deserialize, Serialize};
 
-use crate::resolved_artifact::short_hash;
+use crate::resolved_artifact::{path_segment, short_hash};
 
 /// Packuments kept between installs, keyed by registry and package, with what is needed to
 /// revalidate them. Best effort: an unreadable or unwritable entry just means a fetch.
@@ -101,14 +101,14 @@ impl MetadataCache {
     }
 
     fn version_path(&self, registry: &str, name: &str, version: &str) -> PathBuf {
-        let file = name.replace('/', "+");
+        let file = path_segment(&format!("{name}@{version}"));
         self.dir
             .join(short_hash(registry))
-            .join(format!("{file}@{version}.json"))
+            .join(format!("{file}.json"))
     }
 
     fn paths(&self, registry: &str, name: &str) -> (PathBuf, PathBuf) {
-        let file = name.replace('/', "+");
+        let file = path_segment(name);
         let dir = self.dir.join(short_hash(registry));
         (
             dir.join(format!("{file}.packument")),
@@ -166,6 +166,24 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn test_every_entry_stays_in_its_registrys_directory() {
+        let cache = MetadataCache::new("/cache".into());
+        let registry = "https://registry.test";
+        let dir = PathBuf::from("/cache").join(short_hash(registry));
+
+        for (name, version) in [
+            ("@types/node", "1.0.0-rc.1+b"),
+            ("evil", "1.0.0/../../../../outside"),
+            ("../../evil", "1.0.0\\..\\outside"),
+        ] {
+            let (packument, meta) = cache.paths(registry, name);
+            for path in [cache.version_path(registry, name, version), packument, meta] {
+                assert_eq!(path.parent(), Some(dir.as_path()), "{path:?}");
+            }
+        }
     }
 
     #[test]

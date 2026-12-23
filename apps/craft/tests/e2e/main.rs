@@ -7,6 +7,7 @@ mod common;
 mod install;
 mod layout;
 mod lockfile;
+mod names;
 mod peers;
 mod platforms;
 mod prune;

@@ -3,7 +3,9 @@ use std::time::Instant;
 
 use contract::{Actor, Context, Pipeline, Result};
 use lockfile::{Lockfile, ROOT_IMPORTER};
-use package::{DependencySpec, InstallPackage, PackageJson, ProjectManifest, VersionRequirement};
+use package::{
+    DependencySpec, InstallPackage, PackageJson, ProjectManifest, VersionRequirement, validate_name,
+};
 use pipeline::{InstallPipe, LinkerPipe};
 use resolver::{ArtifactSource, Edge, ResolvedArtifact};
 
@@ -37,6 +39,9 @@ impl Actor<UpdatePayload> for UpdateActor {
 
     async fn run(&self) -> Result<()> {
         let started = Instant::now();
+        for name in &self.payload.packages {
+            validate_name(name)?;
+        }
         let package_json_path = self.context.project_package_json();
         let package_json = PackageJson::from_file(&package_json_path).await?;
         let mut manifest = ProjectManifest::open(&package_json_path).await?;

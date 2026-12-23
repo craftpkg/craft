@@ -56,6 +56,9 @@ impl Actor<AddActorPayload> for AddPackageActor {
             .iter()
             .map(|literal| self.added_package(literal))
             .collect();
+        for package in &added {
+            package.validate_name("the command line")?;
+        }
         let existing: Vec<InstallPackage> = manifest_packages(&package_json)
             .into_iter()
             .filter(|package| !added.iter().any(|added| added.name == package.name))

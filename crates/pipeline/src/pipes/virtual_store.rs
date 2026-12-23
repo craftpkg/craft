@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use resolver::{ArtifactSource, NodeId, ResolvedArtifact, short_hash};
+use resolver::{ArtifactSource, NodeId, ResolvedArtifact, path_segment, short_hash};
 
 pub const VIRTUAL_STORE_DIR: &str = ".craft";
 /// The hidden hoisting directory inside the virtual store; never a package entry itself.
@@ -66,10 +66,10 @@ impl VirtualStore {
 /// each resolved peer — with `/` escaped (`@scope/x` → `@scope+x`); other sources are told apart
 /// by a hash of their id.
 pub(crate) fn entry_name(node_id: &NodeId, artifact: &ResolvedArtifact) -> String {
-    let name = artifact.name.replace('/', "+");
+    let name = path_segment(&artifact.name);
     let source_hash = || short_hash(&node_id.to_string());
     let entry = match &artifact.source {
-        ArtifactSource::Registry { .. } => node_id.to_string().replace('/', "+"),
+        ArtifactSource::Registry { .. } => path_segment(node_id.as_str()),
         ArtifactSource::Tarball { .. } => format!("{name}@tarball+{}", source_hash()),
         ArtifactSource::LocalTarball { .. } | ArtifactSource::Directory { .. } => {
             format!("{name}@file+{}", source_hash())

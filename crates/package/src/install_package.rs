@@ -1,9 +1,12 @@
 use std::fmt::Display;
 use std::path::PathBuf;
 
+use contract::PackageError;
+
 use crate::DependencySection;
 pub use crate::PackageJson;
 use crate::dependency_spec::{is_location, split_name_and_spec};
+use crate::package_name::validate_dependency;
 
 #[derive(Debug, Clone)]
 pub struct InstallPackage {
@@ -71,6 +74,16 @@ impl InstallPackage {
     pub fn with_base_dir(mut self, base_dir: PathBuf) -> Self {
         self.base_dir = Some(base_dir);
         self
+    }
+
+    /// Checks the name it will be installed under. A bare location has none yet: it is named after
+    /// the package found there.
+    pub fn validate_name(&self, listed_by: &str) -> Result<(), PackageError> {
+        let is_bare_location = self.version.is_none() && is_location(&self.name);
+        if is_bare_location {
+            return Ok(());
+        }
+        validate_dependency(&self.name, self.version.as_deref(), listed_by)
     }
 
     pub fn to_cache_key(&self) -> String {

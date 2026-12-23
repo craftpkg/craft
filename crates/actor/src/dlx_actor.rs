@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use contract::{Actor, Context, Result, ScriptError};
-use package::{DependencySpec, InstallPackage, PackageBin, PackageJson, VersionRequirement};
+use lockfile::{Lockfile, ROOT_IMPORTER};
+use package::{DependencySpec, InstallPackage, PackageJson, VersionRequirement};
+use pipeline::package_bins;
 use process::{Process, ScriptPackage, script_path};
 use progress::{OutputMode, Reporter};
 use resolver::short_hash;
@@ -129,18 +132,13 @@ impl DlxActor {
 
 /// The bin `craft dlx <pkg>` runs: the package's only bin, or the one named after it.
 async fn default_bin(dir: &Path, name: &str) -> Result<String> {
-    let manifest_path = dir.join("node_modules").join(name).join("package.json");
-    let manifest = PackageJson::from_file(&manifest_path).await?;
+    let package_dir = dir.join("node_modules").join(name);
+    let manifest = PackageJson::from_file(&package_dir.join("package.json")).await?;
     let unscoped = name.rsplit('/').next().unwrap_or(name).to_string();
-    let available: Vec<String> = match &manifest.bin {
-        Some(PackageBin::String(_)) => vec![unscoped.clone()],
-        Some(PackageBin::Map(bins)) => {
-            let mut names: Vec<String> = bins.keys().cloned().collect();
-            names.sort();
-            names
-        }
-        None => Vec::new(),
-    };
+    let linked_name = locked_name(dir, name).await?;
+    let available: Vec<String> = package_bins(&linked_name, &manifest, &package_dir)
+        .into_keys()
+        .collect();
 
     match available.as_slice() {
         [only] => Ok(only.clone()),
@@ -152,4 +150,19 @@ async fn default_bin(dir: &Path, name: &str) -> Result<String> {
         }
         .into()),
     }
+}
+
+/// The name the installed package was resolved under, which the linker names a string `bin` after.
+/// The package.json in its tarball may have another one.
+async fn locked_name(dir: &Path, dependency: &str) -> Result<String> {
+    let lockfile = Lockfile::load(dir).await?;
+    lockfile
+        .as_ref()
+        .and_then(|lockfile| {
+            let importer = lockfile.importer(ROOT_IMPORTER)?;
+            let locked = importer.dependencies.get(dependency)?;
+            lockfile.packages.get(&locked.version)
+        })
+        .map(|package| package.name.clone())
+        .with_context(|| format!("{dependency} is missing from craft.lock"))
 }

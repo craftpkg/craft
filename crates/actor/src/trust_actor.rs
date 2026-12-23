@@ -1,5 +1,5 @@
 use contract::{Actor, Context, Result};
-use package::ProjectManifest;
+use package::{ProjectManifest, validate_name};
 
 use crate::{InstallActor, InstallOptions};
 
@@ -15,6 +15,9 @@ impl Actor<Vec<String>> for TrustActor {
     }
 
     async fn run(&self) -> Result<()> {
+        for name in &self.packages {
+            validate_name(name)?;
+        }
         let mut manifest = ProjectManifest::open(&self.context.project_package_json()).await?;
         if manifest.trust(&self.packages) {
             manifest.save().await?;

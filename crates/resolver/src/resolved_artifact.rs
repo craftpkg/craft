@@ -85,12 +85,10 @@ impl ResolvedArtifact {
                     .integrity
                     .as_ref()
                     .map_or_else(|| tarball_url.clone(), Integrity::to_string);
-                let escaped_name = self.name.replace('/', "+");
-                context.store_dir().join(format!(
-                    "{escaped_name}@{}-{}",
-                    self.version,
-                    short_hash(&key)
-                ))
+                let release = path_segment(&format!("{}@{}", self.name, self.version));
+                context
+                    .store_dir()
+                    .join(format!("{release}-{}", short_hash(&key)))
             }
             ArtifactSource::Link { path } | ArtifactSource::Directory { path } => path.clone(),
             ArtifactSource::Tarball { .. } | ArtifactSource::LocalTarball { .. } => {
@@ -118,6 +116,17 @@ pub fn short_hash(key: &str) -> String {
     hex[..SOURCE_HASH_LENGTH].to_string()
 }
 
+/// `text` as the name of a single file or directory: `@scope/x` becomes `@scope+x`.
+pub fn path_segment(text: &str) -> String {
+    text.chars()
+        .map(|character| match character {
+            '/' | '\\' => '+',
+            ':' if cfg!(windows) => '+',
+            other => other,
+        })
+        .collect()
+}
+
 pub(crate) fn git_package_dir(context: &Context, url: &str, sha: &str) -> PathBuf {
     store_entry(context, "git", &format!("{url}#{sha}"))
 }
@@ -143,6 +152,31 @@ mod tests {
             platform: Default::default(),
             package: None,
         }
+    }
+
+    #[test]
+    fn test_registry_packages_stay_directly_in_the_store() {
+        let context = Context::new("/work/app".into(), "/home/me/.craft".into(), false);
+        let entry = |name: &str, version: &str| {
+            let artifact = ResolvedArtifact {
+                name: name.to_string(),
+                version: version.to_string(),
+                source: ArtifactSource::Registry {
+                    tarball_url: "https://registry.test/x.tgz".to_string(),
+                },
+                integrity: None,
+                package: None,
+                platform: PlatformConstraints::default(),
+            };
+            let dir = artifact.package_dir(&context);
+            assert_eq!(dir.parent(), Some(context.store_dir().as_path()), "{dir:?}");
+            dir.file_name().unwrap().to_string_lossy().into_owned()
+        };
+
+        assert!(entry("@types/node", "1.0.0-rc.1+b").starts_with("@types+node@1.0.0-rc.1+b-"));
+        entry("evil", "1.0.0/../../../../outside");
+        entry("evil", "1.0.0\\..\\outside");
+        entry("../../evil", "1.0.0");
     }
 
     #[test]
