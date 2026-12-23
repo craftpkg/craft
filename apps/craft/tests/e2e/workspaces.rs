@@ -202,6 +202,25 @@ fn reports_invalid_workspaces_patterns() {
 }
 
 #[test]
+fn warns_when_workspaces_is_a_string() {
+    let registry = MockRegistry::start();
+    let project = Project::workspace(
+        &registry,
+        json!({ "name": "repo", "workspaces": "packages/*" }),
+        &[("packages/ui", json!({ "name": "ui" }))],
+    );
+
+    project
+        .craft()
+        .arg("install")
+        .assert()
+        .success()
+        .stderr(contains(
+            "warning: ignoring \"workspaces\" in package.json: it must be an array of patterns, like [\"packages/*\"]",
+        ));
+}
+
+#[test]
 fn explains_a_workspace_dependency_outside_the_workspace() {
     let registry = MockRegistry::start();
     let project = Project::workspace(

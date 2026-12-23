@@ -92,6 +92,12 @@ impl PackageJson {
         crate::workspace::patterns_from_field(self.other.get("workspaces")?)
     }
 
+    /// Whether the `workspaces` field lists its patterns as something other than an array.
+    pub fn has_malformed_workspaces(&self) -> bool {
+        let field = self.other.get("workspaces");
+        field.is_some_and(crate::workspace::is_malformed_field)
+    }
+
     /// `optionalDependencies`, read loosely like peers. npm installs these in place of a
     /// `dependencies` entry of the same name.
     pub fn optional_dependencies(&self) -> Vec<(String, String)> {

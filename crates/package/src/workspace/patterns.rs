@@ -105,17 +105,25 @@ impl Pattern {
 /// The patterns of a `workspaces` field: npm's array, or Yarn's `{ "packages": [...] }`. `None`
 /// when the field is missing or has another shape.
 pub(crate) fn patterns_from_field(field: &Value) -> Option<Vec<String>> {
-    let globs = match field {
-        Value::Array(globs) => globs,
-        Value::Object(config) => config.get("packages")?.as_array()?,
-        _ => return None,
-    };
+    let globs = listed_patterns(field)?.as_array()?;
     Some(
         globs
             .iter()
             .filter_map(|glob| glob.as_str().map(str::to_string))
             .collect(),
     )
+}
+
+/// Whether a `workspaces` field lists its patterns as something other than an array.
+pub(crate) fn is_malformed_field(field: &Value) -> bool {
+    listed_patterns(field).is_some_and(|patterns| !patterns.is_array())
+}
+
+fn listed_patterns(field: &Value) -> Option<&Value> {
+    match field {
+        Value::Object(config) => config.get("packages"),
+        _ => Some(field),
+    }
 }
 
 fn is_searchable(part: &str) -> bool {

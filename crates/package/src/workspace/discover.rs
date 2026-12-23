@@ -37,6 +37,10 @@ impl Workspace {
 
     pub fn discover(root: &Path) -> Result<Self> {
         let root_manifest = read_manifest(root)?;
+        let shape_warning = root_manifest.has_malformed_workspaces().then(|| {
+            "ignoring \"workspaces\" in package.json: it must be an array of patterns, like [\"packages/*\"]"
+                .to_string()
+        });
         let globs = root_manifest.workspace_patterns().unwrap_or_default();
         let patterns = WorkspacePatterns::parse(&globs)?;
 
@@ -78,7 +82,11 @@ impl Workspace {
                     "workspaces pattern \"{dir}\" matches no package: {dir}/package.json is missing"
                 )
             });
-        let warnings = nested_warnings.chain(missing_warnings).collect();
+        let warnings = shape_warning
+            .into_iter()
+            .chain(nested_warnings)
+            .chain(missing_warnings)
+            .collect();
         let by_name = index_names(&packages)?;
         Ok(Self {
             root: root.to_path_buf(),
@@ -296,6 +304,24 @@ mod tests {
                 "workspaces pattern \"tools/cli\" matches no package: tools/cli/package.json is missing"
             ]
         );
+    }
+
+    #[test]
+    fn test_warns_about_a_workspaces_field_that_is_not_an_array() {
+        let expected = "ignoring \"workspaces\" in package.json: it must be an array of patterns, like [\"packages/*\"]";
+        for (field, warnings) in [
+            (json!("packages/*"), vec![expected]),
+            (json!({ "packages": "packages/*" }), vec![expected]),
+            (json!({ "nohoist": ["react"] }), vec![]),
+            (json!(["packages/*"]), vec![]),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            write_manifest(&root, ".", json!({ "workspaces": field }));
+
+            let workspace = Workspace::discover(root.path()).unwrap();
+
+            assert_eq!(workspace.warnings, warnings, "{field}");
+        }
     }
 
     #[test]
