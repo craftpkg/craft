@@ -1238,11 +1238,13 @@ fn a_symlinked_virtual_store_keeps_the_files_it_points_at() {
     let registry = MockRegistry::start();
     let project = ui_and_web(&registry, json!({ "ms": "^2.0.0" }));
     project.write_file("notes/draft/text.md", "mine");
+    project.write_file("notes/state", "mine too");
     symlink(&project, "../notes", "node_modules/.craft");
 
     project.craft().arg("install").assert().success();
 
     assert_eq!(project.read_file("notes/draft/text.md"), "mine");
+    assert_eq!(project.read_file("notes/state"), "mine too");
     assert_loads_ui(&project, "apps/web");
 }
 
@@ -1951,6 +1953,494 @@ fn dlx_ignores_the_workspace_it_is_started_in() {
         .success()
         .stdout(contains("hello\n"))
         .stderr(contains("packages/ui").not());
+}
+
+fn json_file(project: &Project, path: &str) -> Value {
+    serde_json::from_str(&project.read_file(path)).expect("valid JSON")
+}
+
+/// What craft.lock records for one of an importer's `dependencies`.
+fn locked(project: &Project, importer: &str, name: &str) -> Value {
+    json_file(project, "craft.lock")["importers"][importer]["dependencies"][name]["version"].clone()
+}
+
+/// `packages/ui` is `@acme/ui` 1.0.0, and nothing depends on it yet.
+fn unlinked_workspace(registry: &MockRegistry) -> Project {
+    Project::workspace(
+        registry,
+        repo_json(json!({})),
+        &[
+            ("apps/web", json!({ "name": "web" })),
+            (
+                "packages/ui",
+                json!({ "name": "@acme/ui", "version": "1.0.0" }),
+            ),
+        ],
+    )
+}
+
+#[test]
+fn adds_to_the_current_member() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("ms", "2.1.3"))
+        .publish(PackageFixture::new("zod", "3.0.0"));
+    let project = unlinked_workspace(&registry);
+    project.write_file(
+        "apps/web/package.json",
+        &manifest_with("web", json!({ "zod": "^3.0.0" })).to_string(),
+    );
+    let others = ["package.json", "apps/web/package.json"];
+    let before = others.map(|path| project.read_file(path));
+
+    project
+        .craft_in("packages/ui")
+        .args(["add", "ms"])
+        .assert()
+        .success()
+        .stderr(contains("-w").not());
+
+    assert_eq!(
+        json_file(&project, "packages/ui/package.json"),
+        json!({ "name": "@acme/ui", "version": "1.0.0", "dependencies": { "ms": "^2.1.3" } })
+    );
+    assert_eq!(others.map(|path| project.read_file(path)), before);
+    assert_eq!(locked(&project, "packages/ui", "ms"), "ms@2.1.3");
+    assert_eq!(locked(&project, "apps/web", "zod"), "zod@3.0.0");
+    assert!(missing(&project, "packages/ui/craft.lock"));
+    assert!(project.require_from("packages/ui", "ms").is_ok());
+    assert!(project.require_from("apps/web", "zod").is_ok());
+    project
+        .craft()
+        .arg("install")
+        .assert()
+        .success()
+        .stdout(contains("Already up to date"));
+}
+
+#[test]
+fn adds_a_member_as_workspace_caret() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("@acme/ui", "9.0.0"));
+    let project = unlinked_workspace(&registry);
+    let link = "workspace:packages/ui";
+    let cases = [
+        ("@acme/ui", "workspace:^", link),
+        ("@acme/ui@^1.0.0", "^1.0.0", link),
+        ("@acme/ui@workspace:*", "workspace:*", link),
+        ("@acme/ui@latest", "^9.0.0", "@acme/ui@9.0.0"),
+    ];
+
+    for (literal, saved, version) in cases {
+        project
+            .craft_in("apps/web")
+            .args(["add", literal])
+            .assert()
+            .success();
+
+        let manifest = json_file(&project, "apps/web/package.json");
+        assert_eq!(manifest["dependencies"]["@acme/ui"], saved, "{literal}");
+        assert_eq!(locked(&project, "apps/web", "@acme/ui"), version);
+        project.craft().arg("ci").assert().success();
+    }
+    assert_eq!(
+        project
+            .require_from("apps/web", "@acme/ui")
+            .map(|ui| ui["version"].clone()),
+        Ok(json!("9.0.0"))
+    );
+}
+
+#[test]
+fn a_registry_copy_of_a_member_stays_one() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("@acme/ui", "1.0.0"));
+    let project = unlinked_workspace(&registry);
+    let saved = || json_file(&project, "apps/web/package.json")["dependencies"]["@acme/ui"].clone();
+
+    project
+        .craft_in("apps/web")
+        .args(["add", "@acme/ui@latest"])
+        .assert()
+        .success();
+
+    assert_eq!(saved(), "npm:@acme/ui@^1.0.0");
+    project.craft().arg("ci").assert().success();
+    assert_eq!(locked(&project, "apps/web", "@acme/ui"), "@acme/ui@1.0.0");
+
+    registry.publish(PackageFixture::new("@acme/ui", "2.0.0"));
+    project.write_file(
+        "packages/ui/package.json",
+        &json!({ "name": "@acme/ui", "version": "2.0.0" }).to_string(),
+    );
+    project.write_file(
+        "apps/web/package.json",
+        &manifest_with("web", json!({ "@acme/ui": "~1.0.0" })).to_string(),
+    );
+    project
+        .craft_in("apps/web")
+        .args(["update", "--latest"])
+        .assert()
+        .success();
+
+    assert_eq!(saved(), "npm:@acme/ui@~2.0.0");
+    project.craft().arg("ci").assert().success();
+    assert_eq!(locked(&project, "apps/web", "@acme/ui"), "@acme/ui@2.0.0");
+}
+
+#[test]
+fn saves_a_member_in_the_sections_the_flags_name() {
+    let registry = MockRegistry::start();
+    let link = json!({ "@acme/ui": "workspace:^" });
+    let cases = [
+        ("-D", json!({ "name": "web", "devDependencies": link })),
+        ("-O", json!({ "name": "web", "optionalDependencies": link })),
+        ("-E", json!({ "name": "web", "dependencies": link })),
+        (
+            "-P",
+            json!({ "name": "web", "devDependencies": link, "peerDependencies": link }),
+        ),
+    ];
+
+    for (flag, manifest) in cases {
+        let project = unlinked_workspace(&registry);
+
+        project
+            .craft_in("apps/web")
+            .args(["add", flag, "@acme/ui"])
+            .assert()
+            .success();
+
+        assert_eq!(json_file(&project, "apps/web/package.json"), manifest);
+        project.craft().arg("ci").assert().success();
+    }
+}
+
+#[test]
+fn refuses_to_add_a_package_to_itself() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("@acme/ui", "1.0.0"));
+    let project = unlinked_workspace(&registry);
+    let manifest = project.read_file("packages/ui/package.json");
+
+    for literal in [
+        "@acme/ui",
+        "@acme/ui@workspace:*",
+        "@acme/ui@^1.0.0",
+        "@acme/ui@latest",
+        "me@workspace:@acme/ui@*",
+    ] {
+        for flag in ["-D", "-O"] {
+            project
+                .craft_in("packages/ui")
+                .args(["add", flag, literal])
+                .assert()
+                .failure()
+                .stderr(contains(format!("error: {literal} is the package itself")));
+        }
+    }
+
+    assert_eq!(project.read_file("packages/ui/package.json"), manifest);
+    assert!(missing(&project, "craft.lock"));
+    assert!(missing(&project, "node_modules"));
+}
+
+#[test]
+fn adding_at_the_root_warns_without_w() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.1.3"));
+    let project = unlinked_workspace(&registry);
+    let single = Project::new(&registry, json!({ "name": "app" }));
+    let warning = "adding to the workspace root";
+
+    for start in [".", "apps"] {
+        project
+            .craft_in(start)
+            .args(["add", "ms"])
+            .assert()
+            .success()
+            .stderr(contains(warning).and(contains("-w")));
+    }
+    project
+        .craft()
+        .args(["add", "-w", "ms"])
+        .assert()
+        .success()
+        .stderr(contains(warning).not());
+    for args in [&["add", "ms"][..], &["add", "-w", "ms"]] {
+        single
+            .craft()
+            .args(args)
+            .assert()
+            .success()
+            .stderr(contains(warning).not());
+    }
+
+    assert_eq!(single.package_json()["dependencies"]["ms"], "^2.1.3");
+}
+
+#[test]
+fn w_targets_the_root_from_a_member() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("ms", "2.0.0"))
+        .publish(PackageFixture::new("zod", "3.0.0"));
+    let project = unlinked_workspace(&registry);
+    project.write_file(
+        "packages/ui/package.json",
+        &manifest_with("@acme/ui", json!({ "ms": "^2.0.0" })).to_string(),
+    );
+    let member = project.read_file("packages/ui/package.json");
+    let craft = |args: &[&str]| {
+        project
+            .craft_in("packages/ui")
+            .args(args)
+            .assert()
+            .success()
+            .stderr(contains("adding to the workspace root").not());
+        assert_eq!(project.read_file("packages/ui/package.json"), member);
+    };
+
+    craft(&["add", "-w", "ms"]);
+    craft(&["install", "--workspace-root", "zod"]);
+    assert_eq!(
+        project.package_json()["dependencies"],
+        json!({ "ms": "^2.0.0", "zod": "^3.0.0" })
+    );
+
+    registry.publish(PackageFixture::new("ms", "2.1.0"));
+    craft(&["update", "-w", "ms"]);
+    assert_eq!(locked(&project, ".", "ms"), "ms@2.1.0");
+    assert_eq!(locked(&project, "packages/ui", "ms"), "ms@2.0.0");
+
+    craft(&["remove", "-w", "zod"]);
+    assert_eq!(
+        project.package_json()["dependencies"],
+        json!({ "ms": "^2.0.0" })
+    );
+}
+
+#[test]
+fn a_failed_add_changes_nothing() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("ms", "2.1.3"))
+        .publish(
+            PackageFixture::new("broken", "1.0.0")
+                .manifest_field("scripts", json!({ "postinstall": "exit 7" })),
+        );
+    let mut root = repo_json(json!({ "ms": "^2.0.0" }));
+    root["trustedDependencies"] = json!(["broken"]);
+    let project = Project::workspace(
+        &registry,
+        root,
+        &[
+            ("apps/web", manifest_with("web", json!({ "ms": "^2.0.0" }))),
+            ("packages/ui", json!({ "name": "@acme/ui" })),
+        ],
+    );
+    project.craft().arg("install").assert().success();
+    let files = [
+        "craft.lock",
+        "package.json",
+        "apps/web/package.json",
+        "packages/ui/package.json",
+    ];
+    let before = files.map(|path| project.read_file(path));
+
+    for literal in [
+        "does-not-exist",
+        "broken",
+        "@acme/missing@workspace:*",
+        "@acme/ui@workspace:^2.0.0",
+    ] {
+        project
+            .craft_in("apps/web")
+            .args(["add", "ms", literal])
+            .assert()
+            .failure();
+
+        assert_eq!(
+            files.map(|path| project.read_file(path)),
+            before,
+            "{literal}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unwritable_lockfile_leaves_the_members_package_json_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("ms", "1.0.0"))
+        .publish(PackageFixture::new("ms", "2.0.0"));
+    let project = unlinked_workspace(&registry);
+    let manifest = manifest_with("web", json!({ "ms": "^1.0.0" })).to_string();
+    project.write_file("apps/web/package.json", &manifest);
+    project.craft().arg("install").assert().success();
+    let lockfile = project.read_file("craft.lock");
+    let set_root_mode = |mode| {
+        std::fs::set_permissions(project.path(), std::fs::Permissions::from_mode(mode))
+            .expect("set permissions");
+    };
+
+    for args in [&["add", "ms"][..], &["update", "--latest"]] {
+        set_root_mode(0o555);
+        let result = project.craft_in("apps/web").args(args).assert();
+        set_root_mode(0o755);
+
+        result.failure().stderr(contains("craft.lock"));
+        assert_eq!(project.read_file("apps/web/package.json"), manifest);
+        assert_eq!(project.read_file("craft.lock"), lockfile);
+    }
+}
+
+#[test]
+fn adds_a_folder_relative_to_the_member() {
+    let registry = MockRegistry::start();
+    let project = unlinked_workspace(&registry);
+    project.write_file(
+        "apps/web/libs/x/package.json",
+        &json!({ "name": "x", "version": "1.0.0" }).to_string(),
+    );
+
+    project
+        .craft_in("apps/web")
+        .args(["add", "./libs/x"])
+        .assert()
+        .success();
+
+    let manifest = json_file(&project, "apps/web/package.json");
+    assert_eq!(manifest["dependencies"], json!({ "x": "file:libs/x" }));
+    assert!(
+        project
+            .require_from("apps/web", "x/package.json")
+            .is_ok_and(|x| x["name"] == "x")
+    );
+    project.craft().arg("ci").assert().success();
+}
+
+#[test]
+fn updates_only_the_current_members_direct_dependencies() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.0.0"));
+    let with_ms = |name: &str| manifest_with(name, json!({ "ms": "^2.0.0" }));
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[("packages/a", with_ms("a")), ("packages/b", with_ms("b"))],
+    );
+    project.craft().arg("install").assert().success();
+    registry.publish(PackageFixture::new("ms", "2.1.0"));
+    let assert_versions = || {
+        for (member, version) in [("packages/a", "2.1.0"), ("packages/b", "2.0.0")] {
+            assert_eq!(
+                project
+                    .require_from(member, "ms")
+                    .map(|ms| ms["version"].clone()),
+                Ok(json!(version))
+            );
+        }
+    };
+
+    project
+        .craft_in("packages/a")
+        .arg("update")
+        .assert()
+        .success()
+        .stdout(contains("packages/a\n~ ms 2.0.0 → 2.1.0\n").and(contains("packages/b").not()));
+    assert_versions();
+
+    for member in ["packages/a", "packages/b"] {
+        remove_dir(&project, &format!("{member}/node_modules"));
+    }
+    project.craft().arg("install").assert().success();
+    assert_versions();
+    assert!(missing(&project, "packages/a/craft.lock"));
+}
+
+#[test]
+fn a_bare_update_is_repeatable() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("x", "1.0.0").dependency("y", "^1.0.0"))
+        .publish(PackageFixture::new("y", "1.0.0"));
+    let with_x = |name: &str| manifest_with(name, json!({ "x": "^1.0.0" }));
+    let copy = || {
+        Project::workspace(
+            &registry,
+            repo_json(json!({})),
+            &[("packages/a", with_x("a")), ("packages/b", with_x("b"))],
+        )
+    };
+    let original = copy();
+    original.craft().arg("install").assert().success();
+    let before = original.read_file("craft.lock");
+    registry.publish(PackageFixture::new("y", "1.1.0"));
+
+    let updated: Vec<String> = (0..5)
+        .map(|_| {
+            let project = copy();
+            project.write_file("craft.lock", &before);
+            project
+                .craft_in("packages/a")
+                .arg("update")
+                .assert()
+                .success();
+            project.read_file("craft.lock")
+        })
+        .collect();
+
+    assert!(updated.iter().all(|lockfile| lockfile == &updated[0]));
+    assert!(updated[0].contains("y@1.1.0"));
+    assert!(!updated[0].contains("y@1.0.0"));
+}
+
+#[test]
+fn update_latest_leaves_local_links_alone() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("@acme/ui", "9.0.0"))
+        .publish(PackageFixture::new("@acme/icons", "9.0.0"))
+        .publish(PackageFixture::new("ms", "2.1.3"));
+    let project = unlinked_workspace(&registry);
+    project.write_file(
+        "packages/icons/package.json",
+        &json!({ "name": "@acme/icons", "version": "1.0.0" }).to_string(),
+    );
+    let dependencies = json!({ "@acme/icons": "workspace:^", "@acme/ui": "^1.0.0" });
+    project.write_file(
+        "apps/web/package.json",
+        &manifest_with("web", dependencies).to_string(),
+    );
+    project.craft().arg("install").assert().success();
+    let files = ["apps/web/package.json", "craft.lock"];
+    let before = files.map(|path| project.read_file(path));
+    let commands: [&[&str]; 5] = [
+        &["update"],
+        &["update", "--latest"],
+        &["update", "@acme/ui"],
+        &["update", "@acme/icons"],
+        &["update", "--latest", "@acme/ui", "@acme/icons"],
+    ];
+
+    for args in commands {
+        let output = project.craft_in("apps/web").args(args).assert().success();
+        let stdout = String::from_utf8_lossy(&output.get_output().stdout).into_owned();
+
+        for name in ["ui", "icons"] {
+            let note = format!("@acme/{name} is a workspace package (packages/{name})");
+            let is_named = args.contains(&format!("@acme/{name}").as_str());
+            assert_eq!(stdout.contains(&note), is_named, "{args:?}: {stdout}");
+        }
+        assert_eq!(
+            files.map(|path| project.read_file(path)),
+            before,
+            "{args:?}"
+        );
+    }
 }
 
 /// Writes a script that prints `text`, marked executable as build tools do for bins.

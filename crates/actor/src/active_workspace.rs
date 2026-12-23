@@ -64,6 +64,27 @@ impl ActiveWorkspace {
         self.manifest(&self.target)
     }
 
+    pub fn target_package(&self) -> Result<&WorkspacePackage> {
+        self.package(&self.target)
+    }
+
+    /// Whether the command acts on the root of a workspace that has other packages.
+    pub fn targets_shared_root(&self) -> bool {
+        self.target == ROOT_IMPORTER && members(&self.workspace).next().is_some()
+    }
+
+    /// The spec to save for a dependency of the target that came from the registry: `range`, or an
+    /// alias when `range` would link to a member from the next install on.
+    pub fn registry_spec(&self, name: &str, range: String) -> Result<String> {
+        let target = self.target_package()?;
+        let would_link = self.workspace.local_target(target, name, &range)?.is_some();
+        Ok(if would_link {
+            format!("npm:{name}@{range}")
+        } else {
+            range
+        })
+    }
+
     /// What every package of the workspace asks for, as far as possible at its locked versions.
     pub fn requests(&self, lockfile: Option<&Lockfile>, production: bool) -> Vec<ImporterRequest> {
         self.workspace
@@ -102,10 +123,13 @@ impl ActiveWorkspace {
     }
 
     fn manifest(&self, id: &str) -> Result<&PackageJson> {
+        Ok(&self.package(id)?.manifest)
+    }
+
+    fn package(&self, id: &str) -> Result<&WorkspacePackage> {
         self.workspace
             .packages
             .get(id)
-            .map(|package| &package.manifest)
             .with_context(|| format!("{id} is not a package in this workspace"))
     }
 }

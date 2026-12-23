@@ -102,6 +102,14 @@ impl Context {
         }
     }
 
+    /// The same settings acting on the workspace root, wherever in the workspace craft was started.
+    pub fn targeting_root(self) -> Self {
+        Self {
+            project: self.root.clone(),
+            ..self
+        }
+    }
+
     pub fn with_registry(mut self, registry: &str) -> Self {
         self.registry = self.registry.with_default_registry(registry);
         self
@@ -250,6 +258,23 @@ mod tests {
         assert_eq!(
             context.project_node_modules(),
             PathBuf::from("/work/repo/apps/web/node_modules")
+        );
+    }
+
+    #[test]
+    fn test_targeting_root_changes_only_the_project() {
+        let location = Location {
+            invocation_dir: "/work/repo/apps/web/src".into(),
+            project: "/work/repo/apps/web".into(),
+            root: "/work/repo".into(),
+        };
+        let context = Context::at(location, "/home/me/.craft".into(), false).targeting_root();
+
+        assert_eq!(context.project, PathBuf::from("/work/repo"));
+        assert_eq!(context.root, PathBuf::from("/work/repo"));
+        assert_eq!(
+            context.invocation_dir,
+            PathBuf::from("/work/repo/apps/web/src")
         );
     }
 

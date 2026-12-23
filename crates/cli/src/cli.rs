@@ -45,6 +45,8 @@ pub enum Commands {
         packages: Vec<String>,
         #[command(flatten)]
         save: SaveFlags,
+        #[command(flatten)]
+        target: TargetFlags,
         /// Run no lifecycle scripts.
         #[arg(long)]
         ignore_scripts: bool,
@@ -54,6 +56,8 @@ pub enum Commands {
     Remove {
         #[arg(required = true)]
         packages: Vec<String>,
+        #[command(flatten)]
+        target: TargetFlags,
     },
     /// Run a package.json script, or list them when no name is given.
     Run {
@@ -79,6 +83,8 @@ pub enum Commands {
         packages: Vec<String>,
         #[command(flatten)]
         save: SaveFlags,
+        #[command(flatten)]
+        target: TargetFlags,
         /// Install exactly what craft.lock records; fail if it is missing or out of date.
         /// On by default when the CI environment variable is set.
         #[arg(long)]
@@ -116,6 +122,8 @@ pub enum Commands {
         /// Move to the latest versions and rewrite the specifiers in package.json.
         #[arg(short = 'L', long)]
         latest: bool,
+        #[command(flatten)]
+        target: TargetFlags,
     },
     /// Allow packages to run install scripts, then install.
     Trust {
@@ -158,6 +166,14 @@ pub struct SaveFlags {
     pub peer: bool,
 }
 
+/// Which package of a workspace a command edits.
+#[derive(Args, Debug, PartialEq, Clone, Copy, Default)]
+pub struct TargetFlags {
+    /// Edit the package.json at the workspace root instead of the current package's.
+    #[arg(short = 'w', long)]
+    pub workspace_root: bool,
+}
+
 #[derive(Subcommand, Debug, PartialEq, Clone)]
 pub enum CacheCommands {
     /// Remove every stored package and cached registry response.
@@ -185,9 +201,11 @@ pub enum Action {
         optional: bool,
         peer: bool,
         ignore_scripts: bool,
+        workspace_root: bool,
     },
     Remove {
         packages: Vec<String>,
+        workspace_root: bool,
     },
     Run {
         script: String,
@@ -219,6 +237,7 @@ pub enum Action {
     Update {
         packages: Vec<String>,
         latest: bool,
+        workspace_root: bool,
     },
     Exec {
         command: String,
@@ -245,10 +264,12 @@ impl Cli {
             Commands::Add {
                 packages,
                 save,
+                target,
                 ignore_scripts,
-            } => add(packages, save, *ignore_scripts),
-            Commands::Remove { packages } => Action::Remove {
+            } => add(packages, save, target, *ignore_scripts),
+            Commands::Remove { packages, target } => Action::Remove {
                 packages: packages.clone(),
+                workspace_root: target.workspace_root,
             },
             Commands::Run {
                 script: Some(script),
@@ -268,9 +289,10 @@ impl Cli {
             Commands::Install {
                 packages,
                 save,
+                target,
                 ignore_scripts,
                 ..
-            } if !packages.is_empty() => add(packages, save, *ignore_scripts),
+            } if !packages.is_empty() => add(packages, save, target, *ignore_scripts),
             Commands::Install {
                 frozen_lockfile,
                 ignore_scripts,
@@ -298,9 +320,14 @@ impl Cli {
                 command: command.clone(),
                 args: args.clone(),
             },
-            Commands::Update { packages, latest } => Action::Update {
+            Commands::Update {
+                packages,
+                latest,
+                target,
+            } => Action::Update {
                 packages: packages.clone(),
                 latest: *latest,
+                workspace_root: target.workspace_root,
             },
             Commands::Ci { ignore_scripts } => Action::Ci {
                 ignore_scripts: *ignore_scripts,
@@ -313,7 +340,12 @@ impl Cli {
     }
 }
 
-fn add(packages: &[String], save: &SaveFlags, ignore_scripts: bool) -> Action {
+fn add(
+    packages: &[String],
+    save: &SaveFlags,
+    target: &TargetFlags,
+    ignore_scripts: bool,
+) -> Action {
     Action::Add {
         packages: packages.to_vec(),
         dev: save.dev,
@@ -321,6 +353,7 @@ fn add(packages: &[String], save: &SaveFlags, ignore_scripts: bool) -> Action {
         optional: save.optional,
         peer: save.peer,
         ignore_scripts,
+        workspace_root: target.workspace_root,
     }
 }
 
@@ -367,8 +400,47 @@ mod tests {
                 optional: false,
                 peer: false,
                 ignore_scripts: false,
+                workspace_root: false,
             }
         );
+    }
+
+    #[test]
+    fn test_workspace_root_flag() {
+        let added = |workspace_root| Action::Add {
+            packages: vec!["ms".to_string()],
+            dev: true,
+            exact: false,
+            optional: false,
+            peer: false,
+            ignore_scripts: false,
+            workspace_root,
+        };
+        let cases = [
+            (&["add", "-Dw", "ms"][..], added(true)),
+            (&["add", "-D", "ms"], added(false)),
+            (&["install", "-D", "--workspace-root", "ms"], added(true)),
+            (
+                &["remove", "-w", "ms"],
+                Action::Remove {
+                    packages: vec!["ms".to_string()],
+                    workspace_root: true,
+                },
+            ),
+            (
+                &["update", "-w"],
+                Action::Update {
+                    packages: vec![],
+                    latest: false,
+                    workspace_root: true,
+                },
+            ),
+        ];
+
+        for (args, action) in cases {
+            let cli = Cli::parse_from([&["craft"], args].concat());
+            assert_eq!(cli.normalize(), action, "{args:?}");
+        }
     }
 
     #[test]
@@ -387,7 +459,7 @@ mod tests {
     fn test_remove_packages() {
         let cli = Cli::parse_from(["craft", "remove", "react"]);
         match cli.command {
-            Some(Commands::Remove { packages }) => {
+            Some(Commands::Remove { packages, .. }) => {
                 assert_eq!(packages, vec!["react"]);
             }
             _ => panic!("Expected Remove command"),

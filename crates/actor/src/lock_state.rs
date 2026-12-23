@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use contract::{Context, Result, WorkspaceError};
 use lockfile::{Importer, LockedDependency, LockedSource, Lockfile, ROOT_IMPORTER};
 use node_semver::Version;
-use package::{DependencySection, InstallPackage, LockUse, Workspace, WorkspacePackage};
+use package::{
+    DependencySection, InstallPackage, LockUse, ProjectManifest, Workspace, WorkspacePackage,
+};
 use pipeline::{INSTALLED_STATE, ScriptPolicy, Specifiers, VIRTUAL_STORE_DIR, lockfile_from_graph};
 use resolver::ResolutionGraph;
 
@@ -33,6 +35,27 @@ pub(crate) async fn save_lockfile(
     Ok(lockfile)
 }
 
+/// [`save_lockfile`] together with the changed package.json of the project. When craft.lock can't be
+/// written, package.json gets its old content back.
+pub(crate) async fn save_manifest_and_lockfile(
+    context: &Context,
+    manifest: &ProjectManifest,
+    graph: &ResolutionGraph,
+    specifiers: &Specifiers,
+    mode: &InstallMode<'_>,
+) -> Result<Lockfile> {
+    let manifest_path = context.project_package_json();
+    let original = tokio::fs::read(&manifest_path).await?;
+    let lockfile = lockfile_from_graph(graph, specifiers, &context.root);
+    manifest.save().await?;
+    if let Err(error) = lockfile.save(&context.root).await {
+        fsutil::write_if_changed(&manifest_path, &original).await?;
+        return Err(error);
+    }
+    mark_installed(context, &lockfile, mode).await?;
+    Ok(lockfile)
+}
+
 pub(crate) async fn mark_installed(
     context: &Context,
     lockfile: &Lockfile,
@@ -40,12 +63,6 @@ pub(crate) async fn mark_installed(
 ) -> Result<()> {
     let marker = installed_state_path(context);
     fsutil::write_if_changed(&marker, installed_state(lockfile, mode)?.as_bytes()).await?;
-    Ok(())
-}
-
-/// Makes the next install do its work, for a `node_modules` that doesn't match craft.lock.
-pub(crate) async fn mark_outdated(context: &Context) -> Result<()> {
-    fsutil::remove_entry(&installed_state_path(context)).await?;
     Ok(())
 }
 

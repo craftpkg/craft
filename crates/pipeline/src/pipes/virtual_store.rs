@@ -1,3 +1,4 @@
+use std::io;
 use std::path::{Path, PathBuf};
 
 use resolver::{ArtifactSource, NodeId, ResolvedArtifact, path_segment, short_hash};
@@ -25,6 +26,16 @@ impl VirtualStore {
         Self {
             root: node_modules.join(VIRTUAL_STORE_DIR),
         }
+    }
+
+    /// Forgets what `node_modules` was laid out from: until an install completes, it may match
+    /// neither the old lockfile nor the new one.
+    pub async fn forget_installed_state(&self) -> io::Result<()> {
+        // What a symlink leads to isn't craft's, and linking replaces the symlink.
+        if !self.root.is_symlink() {
+            fsutil::remove_entry(&self.root.join(INSTALLED_STATE)).await?;
+        }
+        Ok(())
     }
 
     /// `node_modules/.craft/node_modules`, where every package name is hoisted once. Node's

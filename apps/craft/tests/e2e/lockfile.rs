@@ -1,3 +1,4 @@
+use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 use serde_json::{Value, json};
 use testkit::{MockRegistry, PackageFixture};
@@ -457,6 +458,50 @@ fn a_production_install_that_differs_from_the_lockfile_is_not_up_to_date() {
     install(&["--production", "--frozen-lockfile"]);
     assert_eq!(project.required_version("ms"), Ok("1.1.0".to_string()));
     install(&["--production"]).stdout(predicates::str::contains("Already up to date"));
+}
+
+#[test]
+fn a_failed_install_is_not_up_to_date() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("ms", "1.0.0"))
+        .publish(PackageFixture::new("ms", "2.0.0"))
+        .publish(PackageFixture::new("native", "1.0.0"));
+    let manifest = json!({
+        "dependencies": { "ms": "^1.0.0", "native": "^1.0.0" },
+        "trustedDependencies": ["native"],
+    });
+    let project = Project::new(&registry, manifest.clone());
+    let install = || project.craft().arg("install").assert().success();
+    let up_to_date = || contains("Already up to date");
+    install();
+    let locked = project.read_file("craft.lock");
+    registry.publish(
+        PackageFixture::new("native", "1.1.0")
+            .manifest_field("scripts", json!({ "postinstall": "exit 7" })),
+    );
+    let mut with_failing_script = manifest.clone();
+    with_failing_script["dependencies"]["ms"] = json!("^2.0.0");
+    with_failing_script["scripts"] = json!({ "postinstall": "exit 7" });
+    let failures: [(&Value, &[&str]); 3] = [
+        (&with_failing_script, &["install"]),
+        (&manifest, &["add", "ms@2", "native"]),
+        (&manifest, &["update", "native"]),
+    ];
+
+    for (failing, args) in failures {
+        install().stdout(up_to_date());
+        project.write_file("package.json", &failing.to_string());
+        project.craft().args(args).assert().failure();
+        project.write_file("package.json", &manifest.to_string());
+
+        install().stdout(up_to_date().not());
+
+        for (name, version) in [("ms", "1.0.0"), ("native", "1.0.0")] {
+            assert_eq!(project.required_version(name), Ok(version.to_string()));
+        }
+        assert_eq!(project.read_file("craft.lock"), locked);
+    }
 }
 
 #[test]

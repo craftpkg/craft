@@ -25,7 +25,8 @@ const COPY_EXCLUDED: [&str; 2] = ["node_modules", ".git"];
 /// (`.craft/<entry>/node_modules/<name>`) with its dependencies linked beside it, every package
 /// name hoisted once into `.craft/node_modules`, and each importer's own dependencies linked at
 /// the top of its `node_modules`. Whatever the graph no longer contains is pruned. Nothing
-/// outside the project or workspace is written.
+/// outside the project or workspace is written. The record of what is installed is removed first;
+/// the command writes it again once everything succeeded.
 pub struct LinkerPipe {
     context: Context,
     graph: ResolutionGraph,
@@ -306,6 +307,7 @@ impl Pipeline<()> for LinkerPipe {
     async fn run(&self) -> Result<()> {
         self.protect_sources();
         self.prepare_node_modules().await?;
+        self.store.forget_installed_state().await?;
         let root_node_modules = &self.context.root_node_modules();
         let is_store_fresh = !root_node_modules.exists();
         let mut previously_linked = Vec::new();

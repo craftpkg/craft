@@ -1,16 +1,19 @@
 use anyhow::Context as _;
-use contract::{Actor, Context, Pipeline};
+use contract::{Actor, Context, Pipeline, Result, WorkspaceError};
 use lockfile::Lockfile;
 use package::{DependencySection, DependencySpec, InstallPackage, ProjectManifest};
 use pipeline::{InstallPipe, LinkerPipe};
-use resolver::{ArtifactSource, Edge, ResolvedArtifact};
+use resolver::{ArtifactSource, Edge, EdgeTarget, ResolutionGraph, ResolvedArtifact};
 
 use crate::active_workspace::ActiveWorkspace;
-use crate::lock_state::{InstallMode, save_lockfile};
+use crate::lock_state::{InstallMode, save_manifest_and_lockfile};
 use crate::scripts::{run_install_scripts, script_policy};
 use crate::summary::{report_changes, report_installed};
 use std::collections::BTreeSet;
 use std::time::Instant;
+
+/// What a member is saved as when it is added without a version.
+const MEMBER_SPEC: &str = "workspace:^";
 
 #[derive(Debug)]
 pub struct AddActorPayload {
@@ -21,6 +24,8 @@ pub struct AddActorPayload {
     /// Saved to `peerDependencies`, and to `devDependencies` so it is installed for development.
     pub is_peer: bool,
     pub ignore_scripts: bool,
+    /// The user asked for the workspace root, so adding there needs no warning.
+    pub workspace_root: bool,
 }
 
 impl std::fmt::Display for AddActorPayload {
@@ -41,7 +46,7 @@ impl Actor<AddActorPayload> for AddPackageActor {
 
     /// Installs the added packages together with everything the project already depends on,
     /// so the result is a complete install that pruning can trust.
-    async fn run(&self) -> contract::Result<()> {
+    async fn run(&self) -> Result<()> {
         let started = Instant::now();
         let package_json_path = self.context.project_package_json();
         let mut manifest = ProjectManifest::open(&package_json_path).await?;
@@ -53,10 +58,13 @@ impl Actor<AddActorPayload> for AddPackageActor {
             .payload
             .packages
             .iter()
-            .map(|literal| self.added_package(literal))
-            .collect();
-        for package in &added {
-            package.validate_name("the command line")?;
+            .map(|literal| self.added_package(&active, literal))
+            .collect::<Result<_>>()?;
+        let is_root_unasked = active.targets_shared_root() && !self.payload.workspace_root;
+        if is_root_unasked {
+            self.context.reporter.warn(
+                "adding to the workspace root; run this in a package's directory to add it there, or pass -w to add to the root without this warning",
+            );
         }
         let mut importers = active.requests(lockfile.as_ref(), false);
         for importer in &mut importers {
@@ -92,11 +100,7 @@ impl Actor<AddActorPayload> for AddPackageActor {
         let mut specifiers = active.specifiers();
         let target_specifiers = specifiers.entry(active.target.clone()).or_default();
         for edge in &added_edges {
-            let Some(node_id) = edge.target.package() else {
-                continue;
-            };
-            let artifact = &graph.node(node_id)?.artifact;
-            let spec = saved_spec(edge, artifact, self.payload.is_exact);
+            let spec = self.spec_to_save(&active, &graph, edge)?;
             debug::info!("Saving {}@{}", edge.name, spec);
             save_dependency(&mut manifest, self.section(), &edge.name, &spec);
             if self.payload.is_peer {
@@ -105,14 +109,15 @@ impl Actor<AddActorPayload> for AddPackageActor {
             target_specifiers.insert(edge.name.clone(), spec);
         }
 
-        manifest.save().await?;
-        debug::info!("Updated package.json");
         let mode = InstallMode {
             policy: &policy,
             production: false,
             kept_dev: Vec::new(),
         };
-        let installed_lockfile = save_lockfile(&self.context, &graph, &specifiers, &mode).await?;
+        let installed_lockfile =
+            save_manifest_and_lockfile(&self.context, &manifest, &graph, &specifiers, &mode)
+                .await?;
+        debug::info!("Updated package.json");
         report_changes(&self.context, lockfile.as_ref(), &installed_lockfile);
         report_installed(&self.context, &graph, started);
         Ok(())
@@ -120,14 +125,35 @@ impl Actor<AddActorPayload> for AddPackageActor {
 }
 
 impl AddPackageActor {
-    fn added_package(&self, literal: &str) -> InstallPackage {
+    fn added_package(&self, active: &ActiveWorkspace, literal: &str) -> Result<InstallPackage> {
         let installs_for_development = self.payload.is_dev || self.payload.is_peer;
         let package =
             InstallPackage::from_literal(literal, installs_for_development).without_lock();
-        if self.payload.is_optional {
+        package.validate_name("the command line")?;
+        let package = in_workspace(active, package)?;
+        Ok(if self.payload.is_optional {
             package.optional()
         } else {
             package
+        })
+    }
+
+    fn spec_to_save(
+        &self,
+        active: &ActiveWorkspace,
+        graph: &ResolutionGraph,
+        edge: &Edge,
+    ) -> Result<String> {
+        match &edge.target {
+            EdgeTarget::Package(id) => {
+                let artifact = &graph.node(id)?.artifact;
+                let spec = saved_spec(edge, artifact, self.payload.is_exact);
+                active.registry_spec(&edge.name, spec)
+            }
+            EdgeTarget::Importer(_) => edge
+                .spec
+                .clone()
+                .with_context(|| format!("{} links to a member without a spec", edge.name)),
         }
     }
 
@@ -140,6 +166,31 @@ impl AddPackageActor {
             DependencySection::Dependencies
         }
     }
+}
+
+/// The package as the target package asks for it: a member named without a version is linked. An
+/// error when it is the target itself, or a `workspace:` spec that no member meets.
+fn in_workspace(active: &ActiveWorkspace, mut package: InstallPackage) -> Result<InstallPackage> {
+    let target = active.target_package()?;
+    let spec = DependencySpec::parse(&package.name, package.version.as_deref());
+    let is_by_name = matches!(spec, Ok(DependencySpec::Registry { .. }));
+    let is_target_itself = is_by_name && target.manifest.name.as_ref() == Some(&package.name);
+    if is_target_itself {
+        return Err(WorkspaceError::SelfDependency {
+            dependency: package.to_string(),
+        }
+        .into());
+    }
+
+    let is_member = active.workspace.by_name(&package.name).is_some();
+    let is_unversioned_member = is_member && package.version.is_none();
+    if is_unversioned_member {
+        package.version = Some(MEMBER_SPEC.to_string());
+    }
+    if let Some(spec) = &package.version {
+        active.workspace.local_target(target, &package.name, spec)?;
+    }
+    Ok(package)
 }
 
 /// The project's edge an added package resolved to: matched by name and spec, or for a bare
@@ -213,6 +264,7 @@ mod tests {
             is_optional: false,
             is_peer: false,
             ignore_scripts: false,
+            workspace_root: false,
         };
 
         assert_eq!(format!("{}", payload), "react lodash");
@@ -227,6 +279,7 @@ mod tests {
             is_optional: false,
             is_peer: false,
             ignore_scripts: false,
+            workspace_root: false,
         };
 
         let context = Context::new("/work/app".into(), "/home/me/.craft".into(), false);

@@ -9,7 +9,7 @@ use pipeline::{InstallPipe, LinkerPipe};
 
 use crate::active_workspace::ActiveWorkspace;
 use crate::lock_state::{
-    InstallMode, is_up_to_date, lock_differences, mark_installed, mark_outdated, save_lockfile,
+    InstallMode, is_up_to_date, lock_differences, mark_installed, save_lockfile,
 };
 use crate::scripts::{run_install_scripts, script_policy};
 use crate::summary::{report_changes, report_installed};
@@ -89,9 +89,8 @@ impl Actor<InstallOptions> for InstallActor {
         let keeps_lockfile = is_frozen || self.options.production;
         let installed_lockfile = match lockfile.as_ref().filter(|_| keeps_lockfile) {
             Some(lockfile) => {
-                match matching_lockfile {
-                    Some(_) => mark_installed(&self.context, lockfile, &mode).await?,
-                    None => mark_outdated(&self.context).await?,
+                if matching_lockfile.is_some() {
+                    mark_installed(&self.context, lockfile, &mode).await?;
                 }
                 lockfile.clone()
             }
