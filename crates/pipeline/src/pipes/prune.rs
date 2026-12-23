@@ -16,8 +16,11 @@ pub(crate) struct KeptLinks {
 
 /// Removes what no importer uses any more: every entry of the root's virtual store that no
 /// top-level link of the `importers`, given by their `node_modules`, reaches, and links left
-/// dangling by that.
-pub async fn prune_node_modules(root_node_modules: &Path, importers: &[PathBuf]) -> io::Result<()> {
+/// dangling by that. Returns the names that aren't hoisted any more.
+pub async fn prune_node_modules(
+    root_node_modules: &Path,
+    importers: &[PathBuf],
+) -> io::Result<Vec<String>> {
     let virtual_store = root_node_modules.join(VIRTUAL_STORE_DIR);
     let importers: Vec<&Path> = importers.iter().map(PathBuf::as_path).collect();
     let reachable = reachable_entries(&importers, &virtual_store).await?;
@@ -54,19 +57,20 @@ pub(crate) async fn prune_to_graph(
         .iter()
         .map(|importer| importer.node_modules.as_path())
         .collect();
-    remove_unused(&virtual_store, &importer_dirs, entries).await
+    remove_unused(&virtual_store, &importer_dirs, entries).await?;
+    Ok(())
 }
 
 /// Removes every virtual store entry not in `kept`, then the links left dangling in the store
-/// and in each importer's `node_modules`.
+/// and in each importer's `node_modules`. Returns the names that aren't hoisted any more.
 async fn remove_unused(
     virtual_store: &Path,
     importers: &[&Path],
     kept: &HashSet<String>,
-) -> io::Result<()> {
+) -> io::Result<Vec<String>> {
     // Craft makes the store a real directory, so whatever a symlink leads to isn't its own.
     if virtual_store.is_symlink() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     for (name, path) in dir_entries(virtual_store).await? {
         let is_craft_file = name == HOIST_DIR || name == INSTALLED_STATE;
@@ -78,14 +82,14 @@ async fn remove_unused(
     }
 
     let hoist_dir = virtual_store.join(HOIST_DIR);
-    remove_dangling_links(&hoist_dir).await?;
+    let unhoisted = remove_dangling_links(&hoist_dir).await?;
     remove_empty_scopes(&hoist_dir).await?;
     for node_modules in importers {
         remove_dangling_bins(node_modules, virtual_store).await?;
         remove_dangling_links(node_modules).await?;
         remove_empty_scopes(node_modules).await?;
     }
-    Ok(())
+    Ok(unhoisted)
 }
 
 /// Virtual store entries reachable from the importers' top-level links, following each entry's
@@ -148,15 +152,17 @@ async fn package_entries(node_modules: &Path) -> io::Result<Vec<(String, PathBuf
 }
 
 /// Removes symlinks whose target no longer exists, directly in `dir` and inside its `@scope`
-/// directories.
-async fn remove_dangling_links(dir: &Path) -> io::Result<()> {
-    for (_, path) in package_entries(dir).await? {
+/// directories, returning their names.
+async fn remove_dangling_links(dir: &Path) -> io::Result<Vec<String>> {
+    let mut removed = Vec::new();
+    for (name, path) in package_entries(dir).await? {
         let is_dangling = fs::symlink_metadata(&path).await?.is_symlink() && !path.exists();
         if is_dangling {
             fsutil::remove_entry(&path).await?;
+            removed.push(name);
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// Removes bins whose file no longer exists, except those that packages linked in place, such as
@@ -277,9 +283,11 @@ mod tests {
         let node_modules = dir.path().join("node_modules");
         layout(&node_modules);
 
-        prune_node_modules(&node_modules, std::slice::from_ref(&node_modules))
+        let unhoisted = prune_node_modules(&node_modules, std::slice::from_ref(&node_modules))
             .await
             .unwrap();
+
+        assert_eq!(unhoisted, ["c"]);
 
         let craft = node_modules.join(".craft");
         assert!(craft.join("a@1.0.0").exists());

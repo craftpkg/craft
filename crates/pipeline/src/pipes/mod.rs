@@ -16,4 +16,4 @@ pub use lifecycle::{LifecyclePipe, LifecycleReport, ScriptPolicy, run_project_sc
 pub use linker_pipe::{LinkerPipe, protect_importer};
 pub use lock::{Specifiers, lockfile_from_graph};
 pub use prune::prune_node_modules;
-pub use virtual_store::{INSTALLED_STATE, VIRTUAL_STORE_DIR};
+pub use virtual_store::{INSTALLED_STATE, VIRTUAL_STORE_DIR, forget_installed_state};

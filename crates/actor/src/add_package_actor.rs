@@ -169,13 +169,17 @@ impl AddPackageActor {
 }
 
 /// The package as the target package asks for it: a member named without a version is linked. An
-/// error when it is the target itself, or a `workspace:` spec that no member meets.
+/// error when it is the target itself, which only a project of its own may share a name with, or a
+/// `workspace:` spec that no member meets.
 fn in_workspace(active: &ActiveWorkspace, mut package: InstallPackage) -> Result<InstallPackage> {
     let target = active.target_package()?;
     let spec = DependencySpec::parse(&package.name, package.version.as_deref());
     let is_by_name = matches!(spec, Ok(DependencySpec::Registry { .. }));
     let is_target_itself = is_by_name && target.manifest.name.as_ref() == Some(&package.name);
     if is_target_itself {
+        if !active.has_members() {
+            return Ok(package);
+        }
         return Err(WorkspaceError::SelfDependency {
             dependency: package.to_string(),
         }

@@ -35,8 +35,7 @@ pub(crate) async fn save_lockfile(
     Ok(lockfile)
 }
 
-/// [`save_lockfile`] together with the changed package.json of the project. When craft.lock can't be
-/// written, package.json gets its old content back.
+/// [`save_lockfile`] together with the changed package.json of the project, as [`save_both`] does.
 pub(crate) async fn save_manifest_and_lockfile(
     context: &Context,
     manifest: &ProjectManifest,
@@ -44,16 +43,27 @@ pub(crate) async fn save_manifest_and_lockfile(
     specifiers: &Specifiers,
     mode: &InstallMode<'_>,
 ) -> Result<Lockfile> {
+    let lockfile = lockfile_from_graph(graph, specifiers, &context.root);
+    save_both(context, manifest, &lockfile).await?;
+    mark_installed(context, &lockfile, mode).await?;
+    Ok(lockfile)
+}
+
+/// Writes the project's package.json and craft.lock. When craft.lock can't be written, package.json
+/// gets its old content back.
+pub(crate) async fn save_both(
+    context: &Context,
+    manifest: &ProjectManifest,
+    lockfile: &Lockfile,
+) -> Result<()> {
     let manifest_path = context.project_package_json();
     let original = tokio::fs::read(&manifest_path).await?;
-    let lockfile = lockfile_from_graph(graph, specifiers, &context.root);
     manifest.save().await?;
     if let Err(error) = lockfile.save(&context.root).await {
         fsutil::write_if_changed(&manifest_path, &original).await?;
         return Err(error);
     }
-    mark_installed(context, &lockfile, mode).await?;
-    Ok(lockfile)
+    Ok(())
 }
 
 pub(crate) async fn mark_installed(
@@ -126,8 +136,18 @@ pub(crate) async fn is_up_to_date(
         .packages
         .values()
         .any(|package| matches!(package.resolution, LockedSource::Directory { .. }));
-    let may_skip_install = !has_directories && has_every_node_modules(workspace, mode.production);
-    if !may_skip_install {
+    !has_directories && is_marked_installed(context, lockfile, workspace, mode).await
+}
+
+/// True when `node_modules` was last laid out from `lockfile`, and no package has lost its own
+/// `node_modules` since.
+pub(crate) async fn is_marked_installed(
+    context: &Context,
+    lockfile: &Lockfile,
+    workspace: &Workspace,
+    mode: &InstallMode<'_>,
+) -> bool {
+    if !has_every_node_modules(workspace, mode.production) {
         return false;
     }
 

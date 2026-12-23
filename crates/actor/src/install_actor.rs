@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use contract::{Actor, Context, LockfileError, Pipeline, Result};
 use lockfile::Lockfile;
-use package::{InstallPackage, PackageJson, Workspace};
+use package::{InstallPackage, PackageJson};
 use pipeline::{InstallPipe, LinkerPipe};
 
 use crate::active_workspace::ActiveWorkspace;
@@ -67,7 +67,7 @@ impl Actor<InstallOptions> for InstallActor {
             ensure_lockfile_matches(differences)?;
         }
         if self.options.clean {
-            remove_node_modules(workspace).await?;
+            remove_node_modules(&active.node_modules_dirs()).await?;
         }
         if let Some(lockfile) = matching_lockfile
             && is_up_to_date(&self.context, lockfile, workspace, &mode).await
@@ -113,16 +113,11 @@ fn ensure_lockfile_matches(differences: Option<Vec<String>>) -> Result<()> {
 }
 
 /// Removes the `node_modules` of every package, or none when one of them can't be removed safely.
-async fn remove_node_modules(workspace: &Workspace) -> Result<()> {
-    let folders: Vec<PathBuf> = workspace
-        .packages
-        .values()
-        .map(|package| workspace.dir_of(package).join("node_modules"))
-        .collect();
-    for folder in &folders {
+async fn remove_node_modules(folders: &[PathBuf]) -> Result<()> {
+    for folder in folders {
         fsutil::check_removable(folder)?;
     }
-    for folder in &folders {
+    for folder in folders {
         fsutil::remove_entry(folder).await?;
     }
     Ok(())

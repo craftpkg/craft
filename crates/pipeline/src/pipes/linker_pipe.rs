@@ -16,7 +16,7 @@ use resolver::{
 use super::bins::package_bins;
 use super::prune::{KeptLinks, prune_to_graph};
 use super::real_paths::RealPaths;
-use super::virtual_store::{VIRTUAL_STORE_DIR, VirtualStore, entry_name};
+use super::virtual_store::{VIRTUAL_STORE_DIR, VirtualStore, entry_name, forget_installed_state};
 
 const LINK_CONCURRENCY: usize = 16;
 const COPY_EXCLUDED: [&str; 2] = ["node_modules", ".git"];
@@ -307,8 +307,8 @@ impl Pipeline<()> for LinkerPipe {
     async fn run(&self) -> Result<()> {
         self.protect_sources();
         self.prepare_node_modules().await?;
-        self.store.forget_installed_state().await?;
         let root_node_modules = &self.context.root_node_modules();
+        forget_installed_state(root_node_modules).await?;
         let is_store_fresh = !root_node_modules.exists();
         let mut previously_linked = Vec::new();
         for (id, importer) in &self.graph.importers {

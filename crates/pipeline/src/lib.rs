@@ -2,6 +2,6 @@ pub mod pipes;
 
 pub use pipes::{
     INSTALLED_STATE, ImporterRequest, InstallPipe, LifecyclePipe, LifecycleReport, LinkerPipe,
-    ScriptPolicy, Specifiers, VIRTUAL_STORE_DIR, lockfile_from_graph, package_bins,
-    protect_importer, prune_node_modules, run_project_scripts,
+    ScriptPolicy, Specifiers, VIRTUAL_STORE_DIR, forget_installed_state, lockfile_from_graph,
+    package_bins, protect_importer, prune_node_modules, run_project_scripts,
 };

@@ -1894,6 +1894,7 @@ fn refuses_a_stray_member_lockfile() {
         &["ci"],
         &["update"],
         &["add", "ms"],
+        &["remove", "@acme/ui"],
         &["outdated"],
     ] {
         for start in [".", "packages/ui"] {
@@ -2441,6 +2442,293 @@ fn update_latest_leaves_local_links_alone() {
             "{args:?}"
         );
     }
+}
+
+fn assert_up_to_date(project: &Project) {
+    project
+        .craft()
+        .arg("install")
+        .assert()
+        .success()
+        .stdout(contains("Already up to date"));
+}
+
+/// `a` needs `ms` and `left`, `b` needs `ms`, and the root needs `ms` and `right`.
+fn workspace_sharing_ms(registry: &MockRegistry) -> Project {
+    for name in ["ms", "left", "right"] {
+        registry.publish(PackageFixture::new(name, "1.0.0"));
+    }
+    let project = Project::workspace(
+        registry,
+        repo_json(json!({ "ms": "^1.0.0", "right": "^1.0.0" })),
+        &[
+            (
+                "packages/a",
+                manifest_with("a", json!({ "ms": "^1.0.0", "left": "^1.0.0" })),
+            ),
+            ("packages/b", manifest_with("b", json!({ "ms": "^1.0.0" }))),
+        ],
+    );
+    project.craft().arg("install").assert().success();
+    project
+}
+
+#[test]
+fn removing_from_one_member_keeps_what_others_use() {
+    let registry = MockRegistry::start();
+    let project = workspace_sharing_ms(&registry);
+    let others = ["package.json", "packages/b/package.json"];
+    let before = others.map(|path| project.read_file(path));
+
+    project
+        .craft_in("packages/a")
+        .args(["remove", "ms", "left"])
+        .assert()
+        .success()
+        .stdout(contains("packages/a\n- left 1.0.0\n- ms 1.0.0\n"));
+
+    assert_eq!(
+        json_file(&project, "packages/a/package.json"),
+        json!({ "name": "a" })
+    );
+    assert_eq!(others.map(|path| project.read_file(path)), before);
+    assert!(missing(&project, "packages/a/node_modules/ms"));
+    assert!(missing(&project, "node_modules/.craft/left@1.0.0"));
+    assert!(project.require_from("packages/b", "ms").is_ok());
+    assert!(locked(&project, "packages/a", "ms").is_null());
+    assert_eq!(locked(&project, "packages/b", "ms"), "ms@1.0.0");
+    assert!(!project.read_file("craft.lock").contains("left@1.0.0"));
+    assert!(missing(&project, "packages/a/craft.lock"));
+    assert_up_to_date(&project);
+}
+
+#[test]
+fn removing_from_the_root_keeps_what_members_use() {
+    let registry = MockRegistry::start();
+    let project = workspace_sharing_ms(&registry);
+
+    project
+        .craft()
+        .args(["remove", "ms", "right"])
+        .assert()
+        .success();
+
+    assert!(missing(&project, "node_modules/ms"));
+    assert!(missing(&project, "node_modules/.craft/right@1.0.0"));
+    for (member, name) in [
+        ("packages/a", "ms"),
+        ("packages/a", "left"),
+        ("packages/b", "ms"),
+    ] {
+        assert!(
+            project.require_from(member, name).is_ok(),
+            "{member} {name}"
+        );
+    }
+    assert_up_to_date(&project);
+}
+
+#[test]
+fn remove_makes_no_requests() {
+    let registry = MockRegistry::start();
+    let project = workspace_sharing_ms(&registry);
+    let requests = registry.requested_paths();
+
+    project
+        .craft_in("packages/a")
+        .args(["remove", "ms"])
+        .assert()
+        .success();
+
+    assert_eq!(registry.requested_paths(), requests);
+    assert_up_to_date(&project);
+}
+
+#[test]
+fn removes_a_workspace_link() {
+    let registry = MockRegistry::start();
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[
+            (
+                "packages/ui",
+                json!({ "name": "@acme/ui", "version": "1.0.0", "bin": { "ui": "cli.js" } }),
+            ),
+            (
+                "apps/web",
+                manifest_with("web", json!({ "@acme/ui": "workspace:^" })),
+            ),
+        ],
+    );
+    write_executable(&project, "packages/ui/cli.js", "ui");
+    project.craft().arg("install").assert().success();
+    assert!(!missing(&project, "apps/web/node_modules/.bin/ui"));
+    let files = ["packages/ui/package.json", "packages/ui/cli.js"];
+    let before = files.map(|path| project.read_file(path));
+
+    project
+        .craft_in("apps/web")
+        .args(["remove", "@acme/ui"])
+        .assert()
+        .success()
+        .stdout(contains("- @acme/ui (workspace: packages/ui)"));
+
+    assert!(missing(&project, "apps/web/node_modules/@acme"));
+    assert!(missing(&project, "apps/web/node_modules/.bin/ui"));
+    assert_eq!(files.map(|path| project.read_file(path)), before);
+    assert!(locked(&project, "apps/web", "@acme/ui").is_null());
+    assert_up_to_date(&project);
+}
+
+#[test]
+fn remove_does_not_hide_that_an_install_is_needed() {
+    let registry = MockRegistry::start();
+    type Change = fn(&Project);
+    let changes: [Change; 3] = [
+        |project| remove_dir(project, "packages/b/node_modules"),
+        |project| {
+            let manifest = manifest_with("b", json!({ "ms": "^1.0.0", "right": "^1.0.0" }));
+            project.write_file("packages/b/package.json", &manifest.to_string());
+        },
+        |project| {
+            std::fs::remove_file(project.path().join("node_modules/.craft/state"))
+                .expect("forget what is installed");
+        },
+    ];
+
+    for change in changes {
+        let project = workspace_sharing_ms(&registry);
+        change(&project);
+
+        project
+            .craft_in("packages/a")
+            .args(["remove", "left"])
+            .assert()
+            .success();
+
+        project
+            .craft()
+            .arg("install")
+            .assert()
+            .success()
+            .stdout(contains("Already up to date").not());
+        assert!(project.require_from("packages/b", "ms").is_ok());
+        assert_up_to_date(&project);
+    }
+}
+
+#[test]
+fn install_restores_what_a_removed_package_was_hiding() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("a-tool", "1.0.0").bin("tool", "cli.js"))
+        .publish(PackageFixture::new("b-tool", "1.0.0").bin("tool", "cli.js"))
+        .publish(PackageFixture::new("ms", "1.0.0"))
+        .publish(PackageFixture::new("ms", "2.0.0"))
+        .publish(PackageFixture::new("debug", "1.0.0").dependency("ms", "^2.0.0"));
+    for (dependencies, removed, restored) in [
+        (
+            json!({ "a-tool": "^1.0.0", "b-tool": "^1.0.0" }),
+            "a-tool",
+            "node_modules/.bin/tool",
+        ),
+        (
+            json!({ "ms": "^1.0.0", "debug": "^1.0.0" }),
+            "ms",
+            "node_modules/.craft/node_modules/ms",
+        ),
+    ] {
+        let project = Project::new(&registry, manifest_with("app", dependencies));
+        project.craft().arg("install").assert().success();
+        project.craft().args(["remove", removed]).assert().success();
+
+        project.craft().arg("install").assert().success();
+
+        assert!(!missing(&project, restored), "{restored}");
+        assert_up_to_date(&project);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn install_restores_a_scope_that_remove_made_real() {
+    let registry = MockRegistry::start();
+    let project = unlinked_workspace(&registry);
+    project.write_file(
+        "packages/icons/package.json",
+        &json!({ "name": "@acme/icons", "version": "1.0.0" }).to_string(),
+    );
+    let links = json!({ "@acme/icons": "workspace:*", "@acme/ui": "workspace:*" });
+    project.write_file(
+        "apps/web/package.json",
+        &manifest_with("web", links).to_string(),
+    );
+    project.craft().arg("install").assert().success();
+    remove_dir(&project, "apps/web/node_modules/@acme");
+    symlink(&project, "../../../packages", "apps/web/node_modules/@acme");
+
+    project
+        .craft_in("apps/web")
+        .args(["remove", "@acme/ui"])
+        .assert()
+        .success();
+
+    assert!(!missing(&project, "packages/ui/package.json"));
+    project.craft().arg("install").assert().success();
+    assert!(
+        project
+            .require_from("apps/web", "@acme/icons/package.json")
+            .is_ok()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_from_a_member_sharing_the_roots_node_modules_leaves_the_roots() {
+    let registry = MockRegistry::start();
+    let project = workspace_sharing_ms(&registry);
+    remove_dir(&project, "packages/a/node_modules");
+    symlink(&project, "../../node_modules", "packages/a/node_modules");
+
+    project
+        .craft_in("packages/a")
+        .args(["remove", "ms"])
+        .assert()
+        .success();
+
+    assert!(project.require("ms").is_ok());
+    project.craft().arg("install").assert().success();
+    assert!(project.require_from("packages/a", "left").is_ok());
+}
+
+#[test]
+fn remove_deletes_nothing_when_a_file_cannot_be_read() {
+    let registry = MockRegistry::start();
+    for broken in [
+        "packages/a/package.json",
+        "packages/b/package.json",
+        "craft.lock",
+    ] {
+        let project = workspace_sharing_ms(&registry);
+        project.write_file(broken, "{ broken");
+
+        project
+            .craft_in("packages/a")
+            .args(["remove", "ms"])
+            .assert()
+            .failure()
+            .stderr(contains(broken));
+
+        assert!(!missing(&project, "packages/a/node_modules/ms"), "{broken}");
+    }
+
+    registry.publish(PackageFixture::new("ms", "1.0.0"));
+    let single = Project::new(&registry, manifest_with("app", json!({ "ms": "^1.0.0" })));
+    single.craft().arg("install").assert().success();
+    single.write_file("package.json", "{ broken");
+    single.craft().args(["remove", "ms"]).assert().failure();
+    assert!(!missing(&single, "node_modules/ms"));
 }
 
 /// Writes a script that prints `text`, marked executable as build tools do for bins.

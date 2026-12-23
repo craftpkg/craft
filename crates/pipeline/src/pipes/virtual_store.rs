@@ -28,16 +28,6 @@ impl VirtualStore {
         }
     }
 
-    /// Forgets what `node_modules` was laid out from: until an install completes, it may match
-    /// neither the old lockfile nor the new one.
-    pub async fn forget_installed_state(&self) -> io::Result<()> {
-        // What a symlink leads to isn't craft's, and linking replaces the symlink.
-        if !self.root.is_symlink() {
-            fsutil::remove_entry(&self.root.join(INSTALLED_STATE)).await?;
-        }
-        Ok(())
-    }
-
     /// `node_modules/.craft/node_modules`, where every package name is hoisted once. Node's
     /// lookup from inside the virtual store reaches it, so undeclared requires still resolve.
     pub fn hoist_dir(&self) -> PathBuf {
@@ -71,6 +61,17 @@ impl VirtualStore {
             _ => self.modules_dir(node_id, artifact).join(&artifact.name),
         }
     }
+}
+
+/// Forgets what the root's `node_modules` was laid out from: until a command that changes it
+/// completes, it may match neither the old lockfile nor the new one.
+pub async fn forget_installed_state(root_node_modules: &Path) -> io::Result<()> {
+    let virtual_store = root_node_modules.join(VIRTUAL_STORE_DIR);
+    // What a symlink leads to isn't craft's, and linking replaces the symlink.
+    if !virtual_store.is_symlink() {
+        fsutil::remove_entry(&virtual_store.join(INSTALLED_STATE)).await?;
+    }
+    Ok(())
 }
 
 /// The instance id for registry packages — `<name>@<version>`, plus `_<peer>@<version>` for

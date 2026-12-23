@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::PathBuf;
 
 use anyhow::Context as _;
 use contract::{Context, LockfileError, Result};
@@ -70,7 +71,21 @@ impl ActiveWorkspace {
 
     /// Whether the command acts on the root of a workspace that has other packages.
     pub fn targets_shared_root(&self) -> bool {
-        self.target == ROOT_IMPORTER && members(&self.workspace).next().is_some()
+        self.target == ROOT_IMPORTER && self.has_members()
+    }
+
+    /// Whether there is any package but the root.
+    pub fn has_members(&self) -> bool {
+        members(&self.workspace).next().is_some()
+    }
+
+    /// The `node_modules` of every package, whether or not it exists.
+    pub fn node_modules_dirs(&self) -> Vec<PathBuf> {
+        self.workspace
+            .packages
+            .values()
+            .map(|package| self.workspace.dir_of(package).join("node_modules"))
+            .collect()
     }
 
     /// The spec to save for a dependency of the target that came from the registry: `range`, or an
@@ -136,7 +151,7 @@ impl ActiveWorkspace {
 
 /// Makes deleting the folder of a workspace package, or one that a `file:` or `link:` dependency of
 /// a package points at, an error.
-pub(crate) fn protect_sources(workspace: &Workspace) {
+fn protect_sources(workspace: &Workspace) {
     for (id, package) in &workspace.packages {
         let dir = workspace.dir_of(package);
         protect_importer(id, &dir);
