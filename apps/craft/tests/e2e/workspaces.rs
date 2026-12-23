@@ -2918,6 +2918,90 @@ fn install_after_removing_a_peer_matches_ci() {
     }
 }
 
+const LOST_PEER: &str = "warning: uik needs peer react, which you removed; run \"craft install\" to update craft.lock\n";
+
+#[test]
+fn removing_the_provider_of_a_required_peer_warns() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("react", "18.0.0"))
+        .publish(PackageFixture::new("react", "19.0.0"))
+        .publish(PackageFixture::new("fork", "18.0.0"))
+        .publish(PackageFixture::new("uik", "1.0.0").peer_dependency("react", "^19.0.0"))
+        .publish(PackageFixture::new("other", "1.0.0").dependency("uik", "^1.0.0"));
+    for provider in ["npm:fork@^18.0.0", "^18.0.0"] {
+        let dependencies = json!({ "react": provider, "uik": "^1.0.0", "other": "^1.0.0" });
+        for (dir, root, member) in [
+            (".", dependencies.clone(), json!({})),
+            ("packages/a", json!({}), dependencies.clone()),
+        ] {
+            let project = Project::workspace(
+                &registry,
+                repo_json(root),
+                &[("packages/a", manifest_with("a", member))],
+            );
+            project.craft().arg("install").assert().success();
+
+            project
+                .craft_in(dir)
+                .args(["remove", "react"])
+                .assert()
+                .success()
+                .stderr(LOST_PEER);
+
+            project.craft().arg("install").assert().success();
+            let lockfile = project.read_file("craft.lock");
+            assert_eq!(react_of_uik(&project, dir, &["uik"]), "19.0.0");
+            project.craft().arg("ci").assert().success().stderr("");
+            for path in [&["uik"][..], &["other", "uik"]] {
+                assert_eq!(react_of_uik(&project, dir, path), "19.0.0", "{dir}");
+            }
+            assert_eq!(project.read_file("craft.lock"), lockfile);
+            assert_up_to_date(&project);
+        }
+    }
+}
+
+#[test]
+fn removing_an_optional_or_unused_peer_does_not_warn() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("react", "18.0.0"))
+        .publish(PackageFixture::new("ms", "1.0.0"))
+        .publish(
+            PackageFixture::new("uik", "1.0.0")
+                .peer_dependency("react", "^18.0.0")
+                .manifest_field(
+                    "peerDependenciesMeta",
+                    json!({ "react": { "optional": true } }),
+                ),
+        )
+        .publish(PackageFixture::new("other", "1.0.0").dependency("uik", "^1.0.0"))
+        .publish(PackageFixture::new("needy", "1.0.0").peer_dependency("react", "^18.0.0"));
+    let all = json!({ "react": "^18.0.0", "ms": "^1.0.0", "other": "^1.0.0", "needy": "^1.0.0" });
+    for (dir, root, member) in [
+        (".", all.clone(), json!({})),
+        ("packages/a", json!({}), all.clone()),
+    ] {
+        for removed in [&["ms"][..], &["react", "needy"]] {
+            let project = Project::workspace(
+                &registry,
+                repo_json(root.clone()),
+                &[("packages/a", manifest_with("a", member.clone()))],
+            );
+            project.craft().arg("install").assert().success();
+
+            project
+                .craft_in(dir)
+                .arg("remove")
+                .args(removed)
+                .assert()
+                .success()
+                .stderr("");
+        }
+    }
+}
+
 #[test]
 fn install_hoists_again_after_removing_a_root_dependency() {
     let registry = MockRegistry::start();

@@ -10,6 +10,7 @@ use crate::lock_state::{
     InstallMode, is_marked_installed, lock_differences, mark_installed, save_both,
 };
 use crate::removal::{Removal, is_foreign, shares_folders};
+use crate::removed_peers::lost_required_peers;
 use crate::scripts::script_policy;
 use crate::summary::report_changes;
 
@@ -57,10 +58,9 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
         };
         let is_manifest_changed = self.remove_from_manifest(&mut manifest);
 
-        forget_installed_state(&root_node_modules).await?;
-        let removal = self.clean_node_modules(&active.node_modules_dirs()).await?;
-
         let Some(before) = lockfile else {
+            forget_installed_state(&root_node_modules).await?;
+            self.clean_node_modules(&active.node_modules_dirs()).await?;
             if is_manifest_changed {
                 manifest.save().await?;
             }
@@ -70,13 +70,17 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
         for package_name in &self.payload.packages {
             after.remove_dependency(&active.target, package_name);
         }
+        let node_modules = self.context.project_node_modules();
+        let lost_peers = lost_required_peers(&before, &after, &active.target, &node_modules).await;
+
+        forget_installed_state(&root_node_modules).await?;
+        let removal = self.clean_node_modules(&active.node_modules_dirs()).await?;
         if is_manifest_changed {
             save_both(&self.context, &manifest, &after).await?;
         } else {
             after.save(&self.context.root).await?;
         }
 
-        let node_modules = self.context.project_node_modules();
         let is_still_current = was_current
             && !removal
                 .leaves_gaps(&before, &after, &active.target, &node_modules)
@@ -85,6 +89,11 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
             mark_installed(&self.context, &after, &mode).await?;
         }
         report_changes(&self.context, Some(&before), &after);
+        for (package, peer) in lost_peers {
+            self.context.reporter.warn(format!(
+                "{package} needs peer {peer}, which you removed; run \"craft install\" to update craft.lock"
+            ));
+        }
         Ok(())
     }
 }

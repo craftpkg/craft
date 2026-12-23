@@ -25,10 +25,11 @@ pub async fn prune_node_modules(
     let virtual_store = root_node_modules.join(VIRTUAL_STORE_DIR);
     let importers: Vec<&Path> = importers.iter().map(PathBuf::as_path).collect();
     let reachable = reachable_entries(&importers, &virtual_store).await?;
-    let own: Vec<&Path> = importers
-        .into_iter()
-        .filter(|node_modules| *node_modules == root_node_modules || !node_modules.is_symlink())
-        .collect();
+    let is_crafts_own = |node_modules: &&Path| {
+        let is_root = *node_modules == root_node_modules;
+        is_root || !node_modules.is_symlink()
+    };
+    let own: Vec<&Path> = importers.into_iter().filter(is_crafts_own).collect();
     remove_unused(&virtual_store, &own, &reachable).await
 }
 

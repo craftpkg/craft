@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use lockfile::{Importer, LockedPackage, Lockfile, ROOT_IMPORTER};
+use lockfile::{Importer, LockedDependency, LockedPackage, Lockfile, ROOT_IMPORTER};
 use package::PackageJson;
 use pipeline::package_bins;
 
@@ -131,7 +131,11 @@ fn loses_a_peer(before: &Lockfile, after: &Lockfile, target: &str) -> bool {
         })
 }
 
-fn removed_names<'a>(before: &'a Lockfile, after: &Lockfile, target: &str) -> Vec<&'a String> {
+pub(crate) fn removed_names<'a>(
+    before: &'a Lockfile,
+    after: &Lockfile,
+    target: &str,
+) -> Vec<&'a String> {
     let kept = direct_names(after, target);
     let mut names = direct_names(before, target);
     names.retain(|name| !kept.contains(name));
@@ -139,17 +143,26 @@ fn removed_names<'a>(before: &'a Lockfile, after: &Lockfile, target: &str) -> Ve
 }
 
 fn direct_names<'a>(lockfile: &'a Lockfile, target: &str) -> Vec<&'a String> {
-    let names = |importer: &'a Importer| {
+    let entries = direct_entries(lockfile, target).into_iter();
+    entries.map(|(name, _)| name).collect()
+}
+
+/// The target's own dependencies from every section.
+pub(crate) fn direct_entries<'a>(
+    lockfile: &'a Lockfile,
+    target: &str,
+) -> Vec<(&'a String, &'a LockedDependency)> {
+    let entries = |importer: &'a Importer| {
         importer
             .dependencies
-            .keys()
-            .chain(importer.dev_dependencies.keys())
-            .chain(importer.optional_dependencies.keys())
+            .iter()
+            .chain(&importer.dev_dependencies)
+            .chain(&importer.optional_dependencies)
     };
     lockfile
         .importer(target)
         .into_iter()
-        .flat_map(names)
+        .flat_map(entries)
         .collect()
 }
 
