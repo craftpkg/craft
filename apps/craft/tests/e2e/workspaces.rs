@@ -1553,33 +1553,35 @@ fn a_bin_of_a_member_nothing_links_to_needs_no_install() {
 #[test]
 fn says_how_to_run_a_bin_that_is_not_executable() {
     let registry = MockRegistry::start();
-    let project = Project::workspace(
-        &registry,
-        json!({ "name": "repo", "workspaces": ["apps/*", "packages/*"] }),
-        &[
-            ("packages/ui", json!({ "name": "ui", "bin": "dist/cli.js" })),
-            (
-                "apps/web",
-                json!({ "name": "web", "dependencies": { "ui": "workspace:*" } }),
-            ),
-        ],
-    );
-    project.craft().arg("install").assert().success();
-    project.write_file("packages/ui/dist/cli.js", "#!/usr/bin/env node\n");
-    let file = project.path().join("packages/ui/dist/cli.js");
-    set_mode(&file, 0o644);
-    let file = file.canonicalize().expect("the bin was built");
+    for (dir, quote) in [("packages/ui", ""), ("packages/my ui", "'")] {
+        let project = Project::workspace(
+            &registry,
+            json!({ "name": "repo", "workspaces": ["apps/*", "packages/*"] }),
+            &[
+                (dir, json!({ "name": "ui", "bin": "dist/cli.js" })),
+                (
+                    "apps/web",
+                    json!({ "name": "web", "dependencies": { "ui": "workspace:*" } }),
+                ),
+            ],
+        );
+        project.craft().arg("install").assert().success();
+        project.write_file(&format!("{dir}/dist/cli.js"), "#!/usr/bin/env node\n");
+        let file = project.path().join(dir).join("dist/cli.js");
+        set_mode(&file, 0o644);
+        let file = file.canonicalize().expect("the bin was built");
 
-    for args in [&["ui"][..], &["exec", "ui"]] {
-        project
-            .craft_in("apps/web")
-            .args(args)
-            .assert()
-            .failure()
-            .stderr(format!(
-                "error: ui isn't executable; run \"chmod +x {}\" or let the package's build set it\n",
-                file.display()
-            ));
+        for args in [&["ui"][..], &["exec", "ui"]] {
+            project
+                .craft_in("apps/web")
+                .args(args)
+                .assert()
+                .failure()
+                .stderr(format!(
+                    "error: ui isn't executable; run \"chmod +x {quote}{}{quote}\" or let the package's build set it\n",
+                    file.display()
+                ));
+        }
     }
 }
 

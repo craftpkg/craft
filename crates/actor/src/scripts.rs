@@ -46,9 +46,10 @@ pub(crate) async fn ensure_executable(name: &str, bin: &Path) -> Result<()> {
         return Ok(());
     }
     let file = tokio::fs::canonicalize(bin).await?;
+    let file_arg = file.display().to_string();
     Err(ScriptError::NotExecutable {
         name: name.to_string(),
-        file: file.display().to_string(),
+        command: process::with_args("chmod +x", &[file_arg], &file),
     }
     .into())
 }

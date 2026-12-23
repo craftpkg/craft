@@ -114,8 +114,8 @@ pub enum ScriptError {
     )]
     BinNotFound { name: String },
 
-    #[error("{name} isn't executable; run \"chmod +x {file}\" or let the package's build set it")]
-    NotExecutable { name: String, file: String },
+    #[error("{name} isn't executable; run \"{command}\" or let the package's build set it")]
+    NotExecutable { name: String, command: String },
 
     #[error("{package} has no bin named {name}; it provides: {}", .available.join(", "))]
     NoSuchBin {
