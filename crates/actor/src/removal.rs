@@ -1,8 +1,11 @@
 //! Whether `node_modules` is still a complete install after packages were taken out of it.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use lockfile::{Importer, LockedDependency, LockedPackage, Lockfile, ROOT_IMPORTER};
+use lockfile::{
+    Importer, LOCAL_LINK_PREFIX, LockedDependency, LockedPackage, Lockfile, ROOT_IMPORTER,
+};
 use package::PackageJson;
 use pipeline::package_bins;
 
@@ -163,6 +166,26 @@ pub(crate) fn direct_entries<'a>(
         .importer(target)
         .into_iter()
         .flat_map(entries)
+        .collect()
+}
+
+/// The names an install hoists: the root's own dependencies and those of every package. Workspace
+/// packages are never hoisted.
+pub(crate) fn hoisted_names(lockfile: &Lockfile) -> HashSet<String> {
+    let direct = direct_entries(lockfile, ROOT_IMPORTER)
+        .into_iter()
+        .map(|(name, entry)| (name, &entry.version));
+    let of_packages = lockfile.packages.values().flat_map(|package| {
+        package
+            .dependencies
+            .iter()
+            .chain(&package.peer_dependencies)
+            .chain(&package.optional_dependencies)
+    });
+    direct
+        .chain(of_packages)
+        .filter(|(_, version)| !version.starts_with(LOCAL_LINK_PREFIX))
+        .map(|(name, _)| name.clone())
         .collect()
 }
 

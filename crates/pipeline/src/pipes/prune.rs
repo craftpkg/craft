@@ -16,11 +16,13 @@ pub(crate) struct KeptLinks {
 
 /// Removes what no importer uses any more: every entry of the root's virtual store that no
 /// top-level link of the `importers`, given by their `node_modules`, reaches, and links left
-/// dangling by that. A member's `node_modules` that is a symlink isn't craft's, so nothing in it is
-/// removed. Returns the names that aren't hoisted any more.
+/// dangling by that. Of the hoisted links only those named in `hoisted` stay, if that is known.
+/// A member's `node_modules` that is a symlink isn't craft's, so nothing in it is removed. Returns
+/// the names that aren't hoisted any more.
 pub async fn prune_node_modules(
     root_node_modules: &Path,
     importers: &[PathBuf],
+    hoisted: Option<&HashSet<String>>,
 ) -> io::Result<Vec<String>> {
     let virtual_store = root_node_modules.join(VIRTUAL_STORE_DIR);
     let importers: Vec<&Path> = importers.iter().map(PathBuf::as_path).collect();
@@ -30,18 +32,19 @@ pub async fn prune_node_modules(
         is_root || !node_modules.is_symlink()
     };
     let own: Vec<&Path> = importers.into_iter().filter(is_crafts_own).collect();
-    remove_unused(&virtual_store, &own, &reachable).await
+    remove_unused(&virtual_store, &own, &reachable, hoisted).await
 }
 
 /// Removes what is left over beyond a graph just linked: each importer's top-level links to
-/// packages outside its `names`, virtual store entries outside `entries`, and links left dangling
-/// by those removals. Only symlinks craft could have made are removed at the top level; dot entries
+/// packages outside its `names`, virtual store entries outside `entries`, hoisted links outside
+/// `hoisted`, and links left dangling by those removals. Only symlinks craft could have made are removed at the top level; dot entries
 /// such as `.cache` and real directories are left alone. A member's own virtual store, from when it
 /// was installed as a project of its own, goes too.
 pub(crate) async fn prune_to_graph(
     root_node_modules: &Path,
     importers: &[KeptLinks],
     entries: &HashSet<String>,
+    hoisted: &HashSet<String>,
 ) -> io::Result<()> {
     let real_root_node_modules = fs::canonicalize(root_node_modules).await?;
     for importer in importers {
@@ -63,16 +66,18 @@ pub(crate) async fn prune_to_graph(
         .iter()
         .map(|importer| importer.node_modules.as_path())
         .collect();
-    remove_unused(&virtual_store, &importer_dirs, entries).await?;
+    remove_unused(&virtual_store, &importer_dirs, entries, Some(hoisted)).await?;
     Ok(())
 }
 
-/// Removes every virtual store entry not in `kept`, then the links left dangling in the store
-/// and in each importer's `node_modules`. Returns the names that aren't hoisted any more.
+/// Removes every virtual store entry not in `kept` and every hoisted link not in `hoisted`, then the
+/// links left dangling in the store and in each importer's `node_modules`. Returns the names that
+/// aren't hoisted any more.
 async fn remove_unused(
     virtual_store: &Path,
     importers: &[&Path],
     kept: &HashSet<String>,
+    hoisted: Option<&HashSet<String>>,
 ) -> io::Result<Vec<String>> {
     // Craft makes the store a real directory, so whatever a symlink leads to isn't its own.
     if virtual_store.is_symlink() {
@@ -88,7 +93,16 @@ async fn remove_unused(
     }
 
     let hoist_dir = virtual_store.join(HOIST_DIR);
-    let unhoisted = remove_dangling_links(&hoist_dir).await?;
+    let mut unhoisted = Vec::new();
+    if let Some(hoisted) = hoisted {
+        for (name, path) in package_entries(&hoist_dir).await? {
+            if !hoisted.contains(&name) {
+                fsutil::remove_entry(&path).await?;
+                unhoisted.push(name);
+            }
+        }
+    }
+    unhoisted.extend(remove_dangling_links(&hoist_dir).await?);
     remove_empty_scopes(&hoist_dir).await?;
     for node_modules in importers {
         remove_dangling_bins(node_modules, virtual_store).await?;
@@ -287,9 +301,10 @@ mod tests {
         let node_modules = dir.path().join("node_modules");
         layout(&node_modules);
 
-        let unhoisted = prune_node_modules(&node_modules, std::slice::from_ref(&node_modules))
-            .await
-            .unwrap();
+        let unhoisted =
+            prune_node_modules(&node_modules, std::slice::from_ref(&node_modules), None)
+                .await
+                .unwrap();
 
         assert_eq!(unhoisted, ["c"]);
 
@@ -315,7 +330,7 @@ mod tests {
         .unwrap();
         std::fs::remove_file(root.join("a")).unwrap();
 
-        prune_node_modules(&root, &[root.clone(), member.clone()])
+        prune_node_modules(&root, &[root.clone(), member.clone()], None)
             .await
             .unwrap();
 
@@ -335,7 +350,8 @@ mod tests {
         };
         let entries = HashSet::from(["a@1.0.0".to_string(), "c@1.0.0".to_string()]);
 
-        prune_to_graph(&node_modules, &[kept], &entries)
+        let hoisted = HashSet::from(["c".to_string()]);
+        prune_to_graph(&node_modules, &[kept], &entries, &hoisted)
             .await
             .unwrap();
 
@@ -362,7 +378,7 @@ mod tests {
             node_modules: node_modules.clone(),
             names: HashSet::new(),
         };
-        prune_to_graph(&node_modules, &[kept], &HashSet::new())
+        prune_to_graph(&node_modules, &[kept], &HashSet::new(), &HashSet::new())
             .await
             .unwrap();
 

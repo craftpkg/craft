@@ -106,9 +106,9 @@ impl LinkerPipe {
         }
     }
 
-    /// Hoists one package per name into `.craft/node_modules`: the root's own dependency when it
-    /// has one, otherwise the highest version in the graph.
-    async fn hoist(&self, paths: &RealPaths) -> Result<()> {
+    /// The one package per name to hoist: the root's own dependency when it has one, otherwise the
+    /// highest version in the graph.
+    fn hoisted(&self) -> BTreeMap<&str, &NodeId> {
         let mut hoisted: BTreeMap<&str, &NodeId> = BTreeMap::new();
         let root_dependencies = self
             .graph
@@ -142,12 +142,16 @@ impl LinkerPipe {
             }
         }
 
+        hoisted.retain(|_, id| self.graph.node(id).is_ok_and(|node| self.supports(node)));
+        hoisted
+    }
+
+    /// Links the `hoisted` packages into `.craft/node_modules`.
+    async fn hoist(&self, hoisted: &BTreeMap<&str, &NodeId>, paths: &RealPaths) -> Result<()> {
         let hoist_dir = &self.store.hoist_dir();
-        let installed = hoisted
-            .into_iter()
-            .filter(|(_, id)| self.graph.node(id).is_ok_and(|node| self.supports(node)));
         let links: Vec<_> =
-            installed
+            hoisted
+                .iter()
                 .map(|(name, id)| async move {
                     self.link_package(id, &hoist_dir.join(name), paths).await
                 })
@@ -374,9 +378,10 @@ impl Pipeline<()> for LinkerPipe {
             .iter()
             .map(|(edge, node_modules)| self.link_edge(edge, node_modules, paths))
             .collect();
+        let hoisted = self.hoisted();
         let links = async {
             run_all(dependency_links).await?;
-            self.hoist(paths).await?;
+            self.hoist(&hoisted, paths).await?;
             run_all(direct_links).await
         };
         // Imports are cloned one at a time by the filesystem, so links are made meanwhile.
@@ -399,7 +404,8 @@ impl Pipeline<()> for LinkerPipe {
             .iter()
             .map(|(id, node)| entry_name(id, &node.artifact))
             .collect();
-        prune_to_graph(root_node_modules, &previously_linked, &entries)
+        let hoisted = hoisted.into_keys().map(str::to_string).collect();
+        prune_to_graph(root_node_modules, &previously_linked, &entries, &hoisted)
             .await
             .context("failed to prune node_modules")
     }

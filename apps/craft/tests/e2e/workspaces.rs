@@ -2827,6 +2827,72 @@ fn removing_from_the_root_keeps_what_members_use() {
     assert_up_to_date(&project);
 }
 
+/// The names in `node_modules/.craft/node_modules`.
+fn hoisted(project: &Project) -> Vec<String> {
+    let dir = project.path().join("node_modules/.craft/node_modules");
+    let entries = std::fs::read_dir(dir).expect("hoisted packages").flatten();
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_package_only_members_use_is_not_hoisted_any_more() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("ms", "1.0.0"))
+        .publish(PackageFixture::new("left", "1.0.0"))
+        .publish(PackageFixture::new("zod", "1.0.0"))
+        .publish(PackageFixture::new("debug", "1.0.0").dependency("ms", "^1.0.0"))
+        .publish(PackageFixture::new("log", "1.0.0").dependency("left", "^1.0.0"));
+    let root = json!({ "zod": "^1.0.0", "debug": "^1.0.0" });
+    let member = json!({ "zod": "^1.0.0", "ms": "^1.0.0", "left": "^1.0.0", "log": "^1.0.0" });
+    let without = |dependencies: &Value, name: &str| {
+        let mut dependencies = dependencies.clone();
+        dependencies
+            .as_object_mut()
+            .expect("an object")
+            .remove(name);
+        dependencies
+    };
+    type Step<'a> = (&'a str, &'a str, &'a [&'a str]);
+    let steps: [Step; 3] = [
+        (".", "zod", &["debug", "left", "ms"]),
+        (".", "debug", &["left", "zod"]),
+        ("packages/a", "log", &["debug", "ms", "zod"]),
+    ];
+
+    for (dir, removed, expected) in steps {
+        for by_hand in [false, true] {
+            let project = Project::workspace(
+                &registry,
+                repo_json(root.clone()),
+                &[("packages/a", manifest_with("a", member.clone()))],
+            );
+            project.craft().arg("install").assert().success();
+            assert_eq!(hoisted(&project), ["debug", "left", "ms", "zod"]);
+
+            if by_hand {
+                let manifest = match dir {
+                    "." => repo_json(without(&root, removed)),
+                    _ => manifest_with("a", without(&member, removed)),
+                };
+                project.write_file(&format!("{dir}/package.json"), &manifest.to_string());
+                project.craft().arg("install").assert().success();
+            } else {
+                let mut remove = project.craft_in(dir);
+                remove.args(["remove", removed]).assert().success();
+            }
+
+            assert_eq!(hoisted(&project), expected, "{removed}, {by_hand}");
+            project.craft().arg("ci").assert().success();
+            assert_eq!(hoisted(&project), expected, "{removed} after ci");
+        }
+    }
+}
+
 #[test]
 fn remove_makes_no_requests() {
     let registry = MockRegistry::start();

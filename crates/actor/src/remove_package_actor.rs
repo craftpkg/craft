@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use contract::{Actor, Context, Result};
@@ -9,7 +10,7 @@ use crate::active_workspace::ActiveWorkspace;
 use crate::lock_state::{
     InstallMode, is_marked_installed, lock_differences, mark_installed, save_both,
 };
-use crate::removal::{Removal, is_foreign, shares_folders};
+use crate::removal::{Removal, hoisted_names, is_foreign, shares_folders};
 use crate::removed_peers::lost_required_peers;
 use crate::scripts::script_policy;
 use crate::summary::report_changes;
@@ -38,7 +39,7 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
         let has_package_json = self.context.root.join("package.json").exists();
         if !has_package_json {
             forget_installed_state(&root_node_modules).await?;
-            self.clean_node_modules(std::slice::from_ref(&root_node_modules))
+            self.clean_node_modules(std::slice::from_ref(&root_node_modules), None)
                 .await?;
             return Ok(());
         }
@@ -61,7 +62,8 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
 
         let Some(before) = lockfile else {
             forget_installed_state(&root_node_modules).await?;
-            self.clean_node_modules(&active.node_modules_dirs()).await?;
+            self.clean_node_modules(&active.node_modules_dirs(), None)
+                .await?;
             if is_manifest_changed {
                 manifest.save().await?;
             }
@@ -75,7 +77,9 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
         let lost_peers = lost_required_peers(&before, &after, &active.target, &node_modules).await;
 
         forget_installed_state(&root_node_modules).await?;
-        let removal = self.clean_node_modules(&active.node_modules_dirs()).await?;
+        let removal = self
+            .clean_node_modules(&active.node_modules_dirs(), Some(&hoisted_names(&after)))
+            .await?;
         if is_manifest_changed {
             save_both(&self.context, &manifest, &after).await?;
         } else {
@@ -134,8 +138,12 @@ impl RemovePackageActor {
     }
 
     /// Removes the packages from the project's own `node_modules`, then what none of `importers`,
-    /// the `node_modules` of every package, uses any more.
-    async fn clean_node_modules(&self, importers: &[PathBuf]) -> Result<Removal> {
+    /// the `node_modules` of every package, uses any more. `hoisted` names what stays hoisted.
+    async fn clean_node_modules(
+        &self,
+        importers: &[PathBuf],
+        hoisted: Option<&HashSet<String>>,
+    ) -> Result<Removal> {
         let node_modules = self.context.project_node_modules();
         let root_node_modules = self.context.root_node_modules();
         let mut removal = Removal {
@@ -160,7 +168,7 @@ impl RemovePackageActor {
                 debug::warning!("Package {} not found in node_modules", package_name);
             }
         }
-        removal.unhoisted = prune_node_modules(&root_node_modules, importers).await?;
+        removal.unhoisted = prune_node_modules(&root_node_modules, importers, hoisted).await?;
         Ok(removal)
     }
 }
