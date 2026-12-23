@@ -1,0 +1,8 @@
+{
+  "name": "playground",
+  "private": true,
+  "workspaces": ["apps/*", "packages/*"],
+  "scripts": {
+    "where": "node -e \"console.log('root script, cwd', process.cwd())\""
+  }
+}

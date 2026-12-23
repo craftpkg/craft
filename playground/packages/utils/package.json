@@ -1,0 +1,9 @@
+{
+  "name": "@playground/utils",
+  "version": "1.0.0",
+  "main": "src/index.js",
+  "scripts": {
+    "build": "node -e \"console.log('building @playground/utils')\"",
+    "where": "node -e \"console.log('@playground/utils, cwd', process.cwd(), 'INIT_CWD', process.env.INIT_CWD)\""
+  }
+}

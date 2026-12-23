@@ -1,0 +1,7 @@
+{
+  "name": "standalone-example",
+  "private": true,
+  "scripts": {
+    "where": "node -e \"console.log('standalone, cwd', process.cwd())\""
+  }
+}
