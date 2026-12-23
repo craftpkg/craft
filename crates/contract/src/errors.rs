@@ -66,6 +66,19 @@ pub enum WorkspaceError {
         first: String,
         second: String,
     },
+
+    #[error("{dependency} doesn't match {dir} ({version})")]
+    VersionMismatch {
+        dependency: String,
+        dir: String,
+        version: String,
+    },
+
+    #[error("{dependency} is not a package in this workspace")]
+    NotAMember { dependency: String },
+
+    #[error("{dependency} is the package itself")]
+    SelfDependency { dependency: String },
 }
 
 #[derive(Error, Debug)]

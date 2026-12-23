@@ -1,7 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-
-use node_semver::Version;
 
 use super::discover::{Workspace, WorkspacePackage};
 use crate::{DependencySection, DependencySpec};
@@ -34,10 +31,12 @@ impl ProjectGraph {
             let mut edges: Vec<ProjectEdge> = declared_dependencies(package)
                 .into_iter()
                 .filter_map(|(section, name, spec)| {
-                    let target = workspace.by_name(&name)?;
-                    let is_local = target.dir != package.dir
-                        && links_locally(workspace, package, target, &name, &spec);
-                    is_local.then(|| ProjectEdge {
+                    let target = workspace
+                        .local_target(package, &name, &spec)
+                        .ok()
+                        .flatten()
+                        .or_else(|| path_target(workspace, package, &name, &spec))?;
+                    Some(ProjectEdge {
                         dir: target.dir.clone(),
                         section,
                     })
@@ -205,30 +204,19 @@ fn declared_dependencies(package: &WorkspacePackage) -> Vec<(DependencySection, 
     declared
 }
 
-/// `workspace:` always links; a version range links when the local version satisfies it, and a
-/// `file:` or `link:` path when it points at the package's directory.
-fn links_locally(
-    workspace: &Workspace,
+/// The other member a `file:` or `link:` path points at. It orders the two packages without
+/// making the dependency a local link.
+fn path_target<'a>(
+    workspace: &'a Workspace,
     package: &WorkspacePackage,
-    target: &WorkspacePackage,
     name: &str,
     spec: &str,
-) -> bool {
-    let local_version = target
-        .manifest
-        .version
-        .as_deref()
-        .and_then(|version| Version::parse(version).ok());
+) -> Option<&'a WorkspacePackage> {
     match DependencySpec::parse(name, Some(spec)) {
-        Ok(DependencySpec::Workspace { .. }) => true,
-        Ok(DependencySpec::Registry { requirement, .. }) => {
-            local_version.is_some_and(|version| requirement.matches(&version))
-        }
-        Ok(DependencySpec::File { path, .. } | DependencySpec::Link { path, .. }) => {
-            let from = workspace.dir_of(package);
-            fsutil::normalize_lexically(&from.join(Path::new(&path))) == workspace.dir_of(target)
-        }
-        _ => false,
+        Ok(DependencySpec::File { path, .. } | DependencySpec::Link { path, .. }) => workspace
+            .member_at(package, &path)
+            .filter(|target| target.dir != package.dir),
+        _ => None,
     }
 }
 
@@ -333,6 +321,40 @@ mod tests {
 
         assert!(graph.dependencies("packages/app").is_empty());
         assert!(graph.dependencies("packages/tagged").is_empty());
+    }
+
+    #[test]
+    fn test_edges_follow_aliases_and_paths_to_members_under_other_names() {
+        let (_root, workspace) = workspace(&[
+            root(),
+            ("packages/ui", json!({ "name": "ui", "version": "1.4.0" })),
+            ("packages/icons", json!({ "name": "icons" })),
+            (
+                "packages/app",
+                json!({ "name": "app", "dependencies": {
+                    "kit": "workspace:ui@*",
+                    "glyphs": "link:../icons",
+                } }),
+            ),
+            (
+                "packages/broken",
+                json!({ "name": "broken", "dependencies": { "ui": "workspace:^2.0.0" } }),
+            ),
+        ]);
+
+        let graph = ProjectGraph::new(&workspace);
+
+        assert_eq!(
+            targets(&graph, "packages/app"),
+            [
+                (
+                    "packages/icons".to_string(),
+                    DependencySection::Dependencies
+                ),
+                ("packages/ui".to_string(), DependencySection::Dependencies),
+            ]
+        );
+        assert!(graph.dependencies("packages/broken").is_empty());
     }
 
     #[test]

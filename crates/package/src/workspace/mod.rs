@@ -1,5 +1,6 @@
 mod discover;
 mod graph;
+mod local;
 mod locate;
 pub(crate) mod patterns;
 
