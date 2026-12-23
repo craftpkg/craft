@@ -106,4 +106,4 @@ craft remove express      # remove a dependency and what only it needed
 
 ## Commit the lockfile
 
-Commit `package.json` and `craft.lock`, and add `node_modules` to `.gitignore`. In CI, run `craft ci` or `craft install --frozen-lockfile` (the default when `CI` is set) so the build installs exactly what the lockfile says. See [Continuous integration](./ci).
+Commit `package.json` and `craft.lock`, and add `node_modules` to `.gitignore`. In CI, run `craft ci` or `craft install --frozen-lockfile` (the default when `CI` is set) so the build installs only from the lockfile and fails when it doesn't match `package.json`. See [Continuous integration](./ci).

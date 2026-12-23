@@ -122,6 +122,8 @@ To get the published copy of a member, name a tag: `craft add @acme/ui@latest`. 
 
 A package can't be added to itself.
 
+Run one `craft add` at a time. Two at once in different members both change their `package.json`, but only one of the changes ends up in `craft.lock`, so the next frozen install fails. `craft install` repairs it.
+
 ## Update dependencies
 
 `craft update` updates the package you are in, and `craft update -w` updates the root. The direct dependencies of other members stay at their locked versions, so two members can end up with different versions of one package. Links to members are left alone.

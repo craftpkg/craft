@@ -27,7 +27,7 @@ features:
     linkText: See the benchmarks
   - icon: 🔒
     title: Deterministic
-    details: craft.lock records every resolved version, tarball and integrity hash. Frozen installs, the default in CI, install exactly that.
+    details: craft.lock records every resolved version, tarball and integrity hash. Frozen installs, the default in CI, install only from it and fail when it doesn't match package.json.
   - icon: 📦
     title: Strict and isolated
     details: Every package sees only the dependencies it declares, each project gets its own node_modules/.craft, and the global store is never modified after extraction.
