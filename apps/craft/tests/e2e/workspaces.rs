@@ -1,4 +1,4 @@
-use predicates::prelude::PredicateBooleanExt;
+use predicates::prelude::{Predicate, PredicateBooleanExt, predicate};
 use predicates::str::contains;
 use serde_json::{Value, json};
 use testkit::{MockRegistry, PackageFixture};
@@ -1261,7 +1261,7 @@ fn remove_stops_when_a_member_cannot_be_read() {
         .args(["remove", "left"])
         .assert()
         .failure()
-        .stderr(contains("packages/ui/package.json"));
+        .stderr(names_file("packages/ui/package.json"));
 }
 
 #[test]
@@ -3220,7 +3220,7 @@ fn remove_deletes_nothing_when_a_file_cannot_be_read() {
             .args(["remove", "ms"])
             .assert()
             .failure()
-            .stderr(contains(broken));
+            .stderr(names_file(broken));
 
         assert!(!missing(&project, "packages/a/node_modules/ms"), "{broken}");
     }
@@ -3295,7 +3295,7 @@ fn trust_changes_nothing_when_a_member_cannot_be_read() {
         .args(["trust", "native"])
         .assert()
         .failure()
-        .stderr(contains("packages/a/package.json"));
+        .stderr(names_file("packages/a/package.json"));
 
     assert_eq!(project.read_file("package.json"), root);
 }
@@ -4060,4 +4060,14 @@ fn remove_dir(project: &Project, dir: &str) {
 
 fn missing(project: &Project, relative_path: &str) -> bool {
     std::fs::symlink_metadata(project.path().join(relative_path)).is_err()
+}
+
+/// Whether output names the file at `path`, whichever separators the platform prints.
+fn names_file(path: &str) -> impl Predicate<[u8]> {
+    let path = path.to_string();
+    predicate::function(move |output: &[u8]| {
+        String::from_utf8_lossy(output)
+            .replace('\\', "/")
+            .contains(&path)
+    })
 }
