@@ -37,7 +37,7 @@ fn installs_dependencies_and_their_subtree() {
 
 ## Real-world tests
 
-`apps/craft/tests/real_world/` installs pinned real packages from the npm registry, JSR and GitHub: an Express server, React server rendering with Redux and React Query, a `craft dlx create-vite` project that builds, TypeScript, native packages, git and tarball dependencies, and more. They are ignored by default; `make real-world` runs them, and CI runs them in the `registry-tests` job.
+`apps/craft/tests/real_world/` installs pinned real packages from the npm registry, JSR and GitHub: an Express server, React server rendering with Redux and React Query, a `craft dlx create-vite` project that builds, a Vite app using a workspace library, TypeScript, native packages, git and tarball dependencies, and more. They are ignored by default; `make real-world` runs them, and CI runs them in the `registry-tests` job.
 
 ## Windows
 
