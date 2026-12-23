@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use resolver::{Edge, EdgeTarget, NodeId, ResolutionGraph};
 
-/// Which peers the packages below each package look for in the importer, because nothing in
+/// Which peers the packages below each package may look for in the importer, because nothing in
 /// between provides them. They are why one package can need several instances in a workspace.
+/// Known before resolving, so it includes every fallback a peer has, used or not.
 pub(crate) struct ImporterPeers<'g> {
     graph: &'g ResolutionGraph,
     /// Per package, the peer names packages below it look up in the importer.

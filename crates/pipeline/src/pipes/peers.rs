@@ -37,7 +37,8 @@ pub(crate) struct PeerResolution {
 ///
 /// What is below a package depends on its own dependencies, its resolved peers, and the peers
 /// that packages further down take from the importer. With several importers an instance id
-/// covers all three, so two importers share an instance only when nothing below it can differ.
+/// covers all three, so two importers share an instance only when nothing below it differs. It
+/// covers nothing else, so that installing the same tree again gives the same ids.
 /// With a lone importer the last part is the same everywhere, and ids leave it out.
 ///
 /// Some packages that need each other both as dependencies and as peers have no finite set of
@@ -61,6 +62,7 @@ fn resolve(graph: &ResolutionGraph) -> Result<PeerResolution> {
         shared: has_several_importers.then(|| SharedInstances {
             importer_peers: ImporterPeers::new(graph),
             ids: InstanceIds::default(),
+            importer: ROOT_IMPORTER,
         }),
         instances: BTreeMap::new(),
         in_progress: HashSet::new(),
@@ -72,7 +74,7 @@ fn resolve(graph: &ResolutionGraph) -> Result<PeerResolution> {
     let importers = graph
         .importers
         .iter()
-        .map(|(id, importer)| Ok((id.clone(), resolver.importer(importer)?)))
+        .map(|(id, importer)| Ok((id.clone(), resolver.importer(id, importer)?)))
         .collect::<Result<_>>()?;
 
     let resolved = ResolutionGraph {
@@ -85,7 +87,7 @@ fn resolve(graph: &ResolutionGraph) -> Result<PeerResolution> {
         .map_or(Path::new(""), |importer| &importer.dir);
     Ok(PeerResolution {
         graph: match resolver.shared {
-            Some(shared) => shared.ids.make_readable(resolved, root),
+            Some(shared) => shared.ids.finish(graph, resolved, root),
             None => resolved,
         },
         warnings: resolver.warnings.into_iter().collect(),
@@ -111,7 +113,9 @@ struct PeerResolver<'g> {
 /// What naming instances takes when several importers share them.
 struct SharedInstances<'g> {
     importer_peers: ImporterPeers<'g>,
-    ids: InstanceIds,
+    ids: InstanceIds<'g>,
+    /// The importer being resolved.
+    importer: &'g str,
 }
 
 /// One `node_modules` directory: the owner's dependency edges and its resolved peers.
@@ -161,7 +165,10 @@ impl PeerChain {
 impl<'g> PeerResolver<'g> {
     /// The importer with each dependency pointing at its instance, its own dependencies being
     /// where packages below it find peers their parents don't provide.
-    fn importer(&mut self, importer: &'g GraphImporter) -> Result<GraphImporter> {
+    fn importer(&mut self, id: &'g str, importer: &'g GraphImporter) -> Result<GraphImporter> {
+        if let Some(shared) = &mut self.shared {
+            shared.importer = id;
+        }
         let scope = self.new_scope(&importer.dependencies, BTreeMap::new());
         Ok(GraphImporter {
             dir: importer.dir.clone(),
@@ -337,7 +344,9 @@ impl<'g> PeerResolver<'g> {
             .into_iter()
             .map(|(name, target)| (name, target_id(name, target)))
             .collect();
-        shared.ids.exact(source_id, &own, &from_importer)
+        shared
+            .ids
+            .while_resolving(source_id, &own, &from_importer, shared.importer)
     }
 
     fn resolve_node_peers(
@@ -463,7 +472,7 @@ fn most_repeats(packages: &[NodeId]) -> usize {
 }
 
 /// How a peer called `name` appears in the id of an instance that has it.
-fn target_id(name: &str, target: &EdgeTarget) -> NodeId {
+pub(super) fn target_id(name: &str, target: &EdgeTarget) -> NodeId {
     match target {
         EdgeTarget::Package(id) => id.clone(),
         EdgeTarget::Importer(dir) => NodeId::workspace(name, dir),
@@ -1003,55 +1012,67 @@ mod tests {
 
     /// Follows both graphs from one importer in step, checking they lead to the same packages.
     fn assert_same_tree(importer: &str, left: &PeerResolution, right: &PeerResolution) {
-        let edges_of = |resolution: &PeerResolution, id: &NodeId| {
-            let mut edges = resolution.graph.nodes[id].dependencies.clone();
+        if let Some(difference) = tree_difference(importer, left, right) {
+            panic!("{difference}");
+        }
+    }
+
+    /// Where the trees of one importer first lead to different packages.
+    fn tree_difference(
+        importer: &str,
+        left: &PeerResolution,
+        right: &PeerResolution,
+    ) -> Option<String> {
+        let sorted = |edges: &[Edge]| {
+            let mut edges = edges.to_vec();
             edges.sort_by(|a, b| a.name.cmp(&b.name));
             edges
         };
-        let mut left_edges = left.graph.importers[importer].dependencies.clone();
-        let mut right_edges = right.graph.importers[importer].dependencies.clone();
-        left_edges.sort_by(|a, b| a.name.cmp(&b.name));
-        right_edges.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut pending = vec![(importer.to_string(), left_edges, right_edges)];
+        let direct = |resolution: &PeerResolution| {
+            sorted(&resolution.graph.importers[importer].dependencies)
+        };
+        let below = |resolution: &PeerResolution, id: &NodeId| {
+            sorted(&resolution.graph.nodes[id].dependencies)
+        };
+        let release = |resolution: &PeerResolution, id: &NodeId| {
+            let artifact = &resolution.graph.nodes[id].artifact;
+            (artifact.name.clone(), artifact.version.clone())
+        };
+        let names = |edges: &[Edge]| -> Vec<String> {
+            edges.iter().map(|edge| edge.name.clone()).collect()
+        };
+
+        let mut pending = vec![(importer.to_string(), direct(left), direct(right))];
         let mut seen = HashSet::new();
         while let Some((path, left_edges, right_edges)) = pending.pop() {
-            let names = |edges: &[Edge]| -> Vec<String> {
-                edges.iter().map(|edge| edge.name.clone()).collect()
-            };
-            assert_eq!(names(&left_edges), names(&right_edges), "below {path}");
+            let (left_names, right_names) = (names(&left_edges), names(&right_edges));
+            if left_names != right_names {
+                return Some(format!("below {path}: {left_names:?} or {right_names:?}"));
+            }
             for (left_edge, right_edge) in left_edges.iter().zip(&right_edges) {
                 let path = format!("{path} > {}", left_edge.name);
-                match (&left_edge.target, &right_edge.target) {
-                    (EdgeTarget::Package(left_id), EdgeTarget::Package(right_id)) => {
-                        let version = |resolution: &PeerResolution, id: &NodeId| {
-                            let artifact = &resolution.graph.nodes[id].artifact;
-                            (artifact.name.clone(), artifact.version.clone())
-                        };
-                        assert_eq!(version(left, left_id), version(right, right_id), "{path}");
-                        if seen.insert((left_id.clone(), right_id.clone())) {
-                            pending.push((
-                                path,
-                                edges_of(left, left_id),
-                                edges_of(right, right_id),
-                            ));
-                        }
+                let packages = left_edge.target.package().zip(right_edge.target.package());
+                let Some((left_id, right_id)) = packages else {
+                    if left_edge.target != right_edge.target {
+                        return Some(path);
                     }
-                    (left_target, right_target) => assert_eq!(left_target, right_target, "{path}"),
+                    continue;
+                };
+                if release(left, left_id) != release(right, right_id) {
+                    return Some(format!("{path}: {left_id} or {right_id}"));
+                }
+                if seen.insert((left_id.clone(), right_id.clone())) {
+                    pending.push((path, below(left, left_id), below(right, right_id)));
                 }
             }
         }
+        None
     }
 
     /// A small random graph: packages `p0`…`p5` in two versions, depending on packages and
     /// declaring peers, some without a candidate, installed for three importers.
     fn random_graph(seed: u64) -> ResolutionGraph {
-        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let mut below = move |limit: usize| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 33) as usize % limit
-        };
+        let mut below = random_numbers(seed);
         const NAMES: usize = 6;
         let mut builder = GraphBuilder::new();
         for name in 0..NAMES {
@@ -1093,6 +1114,89 @@ mod tests {
             builder = builder.importer(importer, &dependencies);
         }
         builder.graph
+    }
+
+    /// Numbers below the limit each call names, always the same ones for a seed.
+    fn random_numbers(seed: u64) -> impl FnMut(usize) -> usize {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        move |limit| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % limit
+        }
+    }
+
+    /// `graph` as a later install sees it, where peers may resolve to other fallbacks: whichever
+    /// version is locked, or none.
+    fn with_other_fallbacks(graph: &ResolutionGraph, seed: u64) -> ResolutionGraph {
+        let mut below = random_numbers(seed);
+        let mut later = graph.clone();
+        let peers = later.nodes.values_mut().flat_map(|node| &mut node.peers);
+        for peer in peers.filter(|peer| !peer.optional) {
+            peer.candidate = match below(4) {
+                0 => None,
+                1 => Some(NodeId::new(&peer.name, "1.0.0")),
+                2 => Some(NodeId::new(&peer.name, "2.0.0")),
+                _ => continue,
+            };
+        }
+        later
+    }
+
+    #[test]
+    fn test_ids_depend_only_on_what_was_resolved() {
+        let mut same_trees = 0;
+        for seed in 1..=500 {
+            let graph = random_graph(seed);
+            let fresh = resolve_peers(&graph).unwrap();
+            let locked = resolve_peers(&with_other_fallbacks(&graph, seed + 1)).unwrap();
+            let is_same_tree = graph
+                .importers
+                .keys()
+                .all(|id| tree_difference(id, &fresh, &locked).is_none());
+            if is_same_tree {
+                same_trees += 1;
+                assert_eq!(node_ids(&fresh), node_ids(&locked), "seed {seed}");
+            }
+        }
+        assert!(same_trees > 100, "only {same_trees} graphs kept their tree");
+    }
+
+    #[test]
+    fn test_a_fallback_nobody_needs_leaves_ids_alone() {
+        // `polyfill` depends on `helper`, whose peer `core` the importer provides. The newest
+        // `core` needs a `parser` that the locked one doesn't.
+        let ids_with_fallback = |core: &str| {
+            let core_peer = [("core", "*", Some(core))];
+            let graph = GraphBuilder::new()
+                .package("parser@1.0.0", &[], &[])
+                .package("core@1.0.0", &[], &[])
+                .package("core@2.0.0", &["traverse@1.0.0"], &[])
+                .package("traverse@1.0.0", &[], &[("parser", "*", None)])
+                .package("helper@1.0.0", &[], &core_peer)
+                .package("polyfill@1.0.0", &["helper@1.0.0"], &core_peer)
+                .importer(
+                    "packages/a",
+                    &["core@1.0.0", "parser@1.0.0", "polyfill@1.0.0"],
+                )
+                .member("packages/b", serde_json::json!({}))
+                .graph;
+            node_ids(&resolve_peers(&graph).unwrap())
+        };
+
+        let fresh = ids_with_fallback("core@2.0.0");
+
+        assert_eq!(fresh, ids_with_fallback("core@1.0.0"));
+        assert_eq!(
+            fresh,
+            [
+                "core@1.0.0",
+                "helper@1.0.0_core@1.0.0",
+                "parser@1.0.0",
+                "polyfill@1.0.0_core@1.0.0"
+            ]
+        );
     }
 
     #[test]

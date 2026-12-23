@@ -9,6 +9,7 @@ mod lock;
 mod peers;
 mod prune;
 mod real_paths;
+mod taken_peers;
 mod virtual_store;
 
 pub use bins::{declared_bins, package_bins};

@@ -490,6 +490,86 @@ fn reinstalling_keeps_a_lockfile_with_peers_from_importers_and_members() {
     );
 }
 
+/// The packages in the virtual store, by the name of their folder.
+fn store_entries(project: &Project) -> Vec<String> {
+    let entries = std::fs::read_dir(project.path().join("node_modules/.craft"))
+        .expect("virtual store exists")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned());
+    let mut packages: Vec<String> = entries.filter(|name| name.contains('@')).collect();
+    packages.sort();
+    packages
+}
+
+fn locked_keys(project: &Project) -> Vec<String> {
+    let lockfile = json_file(project, "craft.lock");
+    let packages = lockfile["packages"].as_object().expect("locked packages");
+    let mut keys: Vec<String> = packages.keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn a_peers_unused_newest_version_never_changes_the_lockfile() {
+    // `helper` gets `core` 1 from the member. The newest `core`, which only a first install
+    // looks at, needs a `parser` that `core` 1 doesn't.
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("ms", "1.0.0"))
+        .publish(PackageFixture::new("parser", "1.0.0"))
+        .publish(PackageFixture::new("core", "1.0.0"))
+        .publish(PackageFixture::new("core", "2.0.0").dependency("traverse", "^1.0.0"))
+        .publish(PackageFixture::new("traverse", "1.0.0").peer_dependency("parser", "*"))
+        .publish(PackageFixture::new("helper", "1.0.0").peer_dependency("core", "*"))
+        .publish(
+            PackageFixture::new("polyfill", "1.0.0")
+                .dependency("helper", "^1.0.0")
+                .peer_dependency("core", "*"),
+        )
+        .publish(PackageFixture::new("preset", "1.0.0").dependency("polyfill", "^1.0.0"));
+    let dependencies = json!({ "core": "^1.0.0", "parser": "^1.0.0", "preset": "^1.0.0" });
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[
+            ("packages/a", manifest_with("a", dependencies)),
+            ("packages/b", manifest_with("b", json!({}))),
+        ],
+    );
+    project.craft().arg("install").assert().success();
+    let first = project.read_file("craft.lock");
+    let first_keys = locked_keys(&project);
+    assert_eq!(
+        first_keys,
+        [
+            "core@1.0.0",
+            "helper@1.0.0_core@1.0.0",
+            "parser@1.0.0",
+            "polyfill@1.0.0_core@1.0.0",
+            "preset@1.0.0_core@1.0.0",
+        ]
+    );
+
+    for dir in [".", "packages/a", "packages/b"] {
+        remove_dir(&project, &format!("{dir}/node_modules"));
+    }
+    project.craft().arg("install").assert().success();
+    assert_eq!(project.read_file("craft.lock"), first);
+
+    project.craft().arg("ci").assert().success();
+    assert_eq!(project.read_file("craft.lock"), first);
+    assert_eq!(store_entries(&project), first_keys);
+
+    project
+        .craft_in("packages/b")
+        .args(["add", "ms"])
+        .assert()
+        .success();
+    let mut keys_with_ms = first_keys;
+    keys_with_ms.insert(2, "ms@1.0.0".to_string());
+    assert_eq!(locked_keys(&project), keys_with_ms);
+}
+
 #[test]
 fn reuses_the_version_another_member_locked() {
     let registry = MockRegistry::start();
