@@ -85,7 +85,7 @@ impl Actor<InstallOptions> for InstallActor {
         }
         let graph = pipe.into_graph().await?;
         LinkerPipe::new(&self.context, graph.clone()).run().await?;
-        run_install_scripts(&self.context, graph.clone(), root_manifest, &policy, true).await?;
+        run_install_scripts(&self.context, graph.clone(), &active, &policy, true).await?;
 
         let keeps_lockfile = is_frozen || self.options.production;
         let installed_lockfile = match lockfile.as_ref().filter(|_| keeps_lockfile) {

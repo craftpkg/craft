@@ -12,7 +12,9 @@ mod virtual_store;
 
 pub use bins::package_bins;
 pub use install_pipe::{ImporterRequest, InstallPipe};
-pub use lifecycle::{LifecyclePipe, LifecycleReport, ScriptPolicy, run_project_scripts};
+pub use lifecycle::{
+    LifecyclePipe, LifecycleReport, ScriptPolicy, run_member_scripts, run_project_scripts,
+};
 pub use linker_pipe::{LinkerPipe, protect_importer};
 pub use lock::{Specifiers, lockfile_from_graph};
 pub use prune::prune_node_modules;

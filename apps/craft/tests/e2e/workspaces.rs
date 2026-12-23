@@ -3,7 +3,7 @@ use predicates::str::contains;
 use serde_json::{Value, json};
 use testkit::{MockRegistry, PackageFixture};
 
-use crate::common::{Project, block_on, create_file_script};
+use crate::common::{Project, append_script, block_on, create_file_script, print_script};
 
 /// Prints the name in the script's working directory's package.json, then `INIT_CWD` relative
 /// to it.
@@ -2327,6 +2327,102 @@ fn adds_a_folder_relative_to_the_member() {
 }
 
 #[test]
+fn w_reads_a_relative_location_from_where_it_was_typed() {
+    let registry = MockRegistry::start();
+    let project = unlinked_workspace(&registry);
+    for (dir, name) in [
+        ("packages/ui/libs/x", "x"),
+        ("packages/ui/libs/y", "y"),
+        ("libs/x", "the-roots-x"),
+        ("tools", "tools"),
+    ] {
+        write_lib(&project, dir, name);
+    }
+
+    project
+        .craft_in("packages/ui")
+        .args([
+            "add",
+            "-w",
+            "./libs/x",
+            "link:./libs/y",
+            "z@file:libs/x",
+            "../../tools",
+            "site@workspace:../../apps/web",
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        project.package_json()["dependencies"],
+        json!({
+            "site": "workspace:./apps/web",
+            "tools": "file:tools",
+            "x": "file:packages/ui/libs/x",
+            "y": "link:packages/ui/libs/y",
+            "z": "file:packages/ui/libs/x",
+        })
+    );
+    assert!(project.require("x/package.json").is_ok());
+    project.craft().arg("ci").assert().success();
+}
+
+#[test]
+fn a_relative_location_falls_back_to_where_it_was_typed() {
+    let registry = MockRegistry::start();
+    let workspace = unlinked_workspace(&registry);
+    let single = Project::new(&registry, json!({ "name": "app" }));
+
+    for (project, dir) in [(&workspace, "apps/web/"), (&single, "")] {
+        write_lib(project, &format!("{dir}libs/both"), "in-project");
+        write_lib(project, &format!("{dir}src/libs/both"), "in-src");
+        write_lib(project, &format!("{dir}src/libs/x"), "x");
+
+        project
+            .craft_in(&format!("{dir}src"))
+            .args(["add", "./libs/both", "./libs/x"])
+            .assert()
+            .success();
+
+        assert_eq!(
+            json_file(project, &format!("{dir}package.json"))["dependencies"],
+            json!({ "in-project": "file:libs/both", "x": "file:src/libs/x" })
+        );
+    }
+}
+
+#[test]
+fn refuses_to_add_a_packages_own_folder() {
+    let registry = MockRegistry::start();
+    let project = unlinked_workspace(&registry);
+    create_dir(&project, "packages/ui/src");
+    let files = ["package.json", "packages/ui/package.json"];
+    let before = files.map(|path| project.read_file(path));
+
+    for (dir, args) in [
+        ("packages/ui", &["../ui"][..]),
+        ("packages/ui", &["file:."]),
+        ("packages/ui", &["link:../../packages/ui"]),
+        ("packages/ui", &["me@file:../ui"]),
+        ("packages/ui/src", &["../../ui"]),
+        ("packages/ui", &["-w", "../.."]),
+        (".", &["file:."]),
+    ] {
+        let literal = args.last().expect("a literal");
+        project
+            .craft_in(dir)
+            .arg("add")
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(contains(format!("error: {literal} is the package itself")));
+    }
+
+    assert_eq!(files.map(|path| project.read_file(path)), before);
+    assert!(missing(&project, "node_modules"));
+}
+
+#[test]
 fn updates_only_the_current_members_direct_dependencies() {
     let registry = MockRegistry::start();
     registry.publish(PackageFixture::new("ms", "2.0.0"));
@@ -3010,6 +3106,273 @@ fn outdated_reads_the_root_lockfile_and_skips_local_links() {
     }
 }
 
+/// `web` needs `ui`, which needs `utils`. Each package, the root included, has the scripts that
+/// `scripts` returns for its name.
+fn workspace_with_scripts(registry: &MockRegistry, scripts: impl Fn(&str) -> Value) -> Project {
+    let manifest = |name: &str, dependencies: Value| {
+        json!({
+            "name": name,
+            "version": "1.0.0",
+            "dependencies": dependencies,
+            "scripts": scripts(name),
+        })
+    };
+    let mut root = repo_json(json!({}));
+    root["scripts"] = scripts("repo");
+    Project::workspace(
+        registry,
+        root,
+        &[
+            ("apps/web", manifest("web", json!({ "ui": "workspace:*" }))),
+            (
+                "packages/ui",
+                manifest("ui", json!({ "utils": "workspace:*" })),
+            ),
+            ("packages/utils", manifest("utils", json!({}))),
+        ],
+    )
+}
+
+/// Appends `name` to `ran.txt` at the root of [`workspace_with_scripts`].
+fn log_script(name: &str) -> String {
+    let file = if name == "repo" {
+        "ran.txt"
+    } else {
+        "../../ran.txt"
+    };
+    append_script(file, name)
+}
+
+#[test]
+fn prepares_members_before_their_dependents_and_the_root_last() {
+    let registry = MockRegistry::start();
+    for start in [".", "apps/web"] {
+        let project =
+            workspace_with_scripts(&registry, |name| json!({ "prepare": log_script(name) }));
+
+        project.craft_in(start).arg("install").assert().success();
+        assert_eq!(project.read_file("ran.txt"), "utils\nui\nweb\nrepo\n");
+
+        project
+            .craft_in(start)
+            .arg("install")
+            .assert()
+            .success()
+            .stdout(contains("Already up to date"));
+        project.craft_in(start).arg("ci").assert().success();
+        assert_eq!(
+            project.read_file("ran.txt"),
+            "utils\nui\nweb\nrepo\n".repeat(2)
+        );
+    }
+}
+
+#[test]
+fn member_scripts_run_in_order_in_their_own_folder() {
+    let registry = MockRegistry::start();
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[(
+            "packages/ui",
+            json!({
+                "name": "@acme/ui",
+                "version": "1.2.0",
+                "scripts": {
+                    "prepare": "node log.js",
+                    "postinstall": "node log.js",
+                    "install": "node log.js",
+                    "preinstall": "node log.js",
+                    "build": "node log.js",
+                },
+            }),
+        )],
+    );
+    create_dir(&project, "apps");
+    project.write_file("packages/ui/binding.gyp", "{}");
+    project.write_file(
+        "packages/ui/log.js",
+        r#"const { basename, dirname } = require('path');
+const env = process.env;
+require('fs').appendFileSync('log.txt', [
+    env.npm_lifecycle_event,
+    env.npm_package_name,
+    env.npm_package_version,
+    basename(dirname(env.npm_package_json)),
+    basename(env.INIT_CWD),
+    basename(process.cwd()),
+].join(' ') + '\n');
+"#,
+    );
+
+    project.craft_in("apps").arg("install").assert().success();
+
+    let expected: String = ["preinstall", "install", "postinstall", "prepare"]
+        .map(|event| format!("{event} @acme/ui 1.2.0 ui apps ui\n"))
+        .concat();
+    assert_eq!(project.read_file("packages/ui/log.txt"), expected);
+}
+
+#[test]
+fn a_failing_member_script_fails_the_install() {
+    let registry = MockRegistry::start();
+    let with_prepare = |name: &str, prepare: &str| json!({ "name": name, "scripts": { "prepare": prepare, "preinstall": print_script("early") } });
+    let slowly = |then: &str| format!("node -e \"setTimeout(() => {{ {then} }}, 400)\"");
+    let mut web = with_prepare("web", &create_file_script("ran.txt"));
+    web["dependencies"] = json!({ "a": "workspace:*" });
+    let mut root = repo_json(json!({}));
+    root["scripts"] = json!({ "prepare": create_file_script("ran.txt") });
+    let project = Project::workspace(
+        &registry,
+        root,
+        &[
+            (
+                "packages/a",
+                with_prepare("a", &slowly("console.log('a broke'); process.exit(7)")),
+            ),
+            ("packages/b", with_prepare("b", "echo b broke&& exit 3")),
+            (
+                "packages/c",
+                with_prepare("c", &slowly("require('fs').writeFileSync('ran.txt', '')")),
+            ),
+            ("apps/web", web),
+        ],
+    );
+
+    for _ in 0..2 {
+        project
+            .craft()
+            .arg("install")
+            .assert()
+            .failure()
+            .stderr(contains(
+                "prepare script of packages/a failed with exit code 7:\na broke",
+            ))
+            .stderr(contains("b broke").not().and(contains("early").not()));
+    }
+
+    assert!(!missing(&project, "packages/c/ran.txt"));
+    for path in [
+        "apps/web/ran.txt",
+        "ran.txt",
+        "craft.lock",
+        "node_modules/.craft/state",
+    ] {
+        assert!(missing(&project, path), "{path}");
+    }
+}
+
+#[test]
+fn a_failing_member_script_keeps_the_old_lockfile() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.1.3"));
+    let project = unlinked_workspace(&registry);
+    project.craft().arg("install").assert().success();
+    let lockfile = project.read_file("craft.lock");
+    project.write_file(
+        "packages/ui/package.json",
+        &json!({
+            "name": "@acme/ui",
+            "dependencies": { "ms": "^2.0.0" },
+            "scripts": { "postinstall": "exit 1" },
+        })
+        .to_string(),
+    );
+
+    project
+        .craft()
+        .arg("install")
+        .assert()
+        .failure()
+        .stderr(contains("postinstall script of packages/ui failed"));
+
+    assert_eq!(project.read_file("craft.lock"), lockfile);
+    assert!(missing(&project, "node_modules/.craft/state"));
+}
+
+#[test]
+fn ignore_scripts_skips_member_scripts() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.1.3"));
+    let project = workspace_with_scripts(&registry, |name| json!({ "prepare": log_script(name) }));
+
+    for args in [
+        &["install", "--ignore-scripts"][..],
+        &["ci", "--ignore-scripts"],
+        &["add", "ms"],
+        &["update"],
+        &["remove", "ms"],
+    ] {
+        project
+            .craft_in("packages/ui")
+            .args(args)
+            .assert()
+            .success();
+        assert!(missing(&project, "ran.txt"), "{args:?}");
+    }
+}
+
+#[test]
+fn shows_member_script_output_only_with_debug() {
+    let registry = MockRegistry::start();
+    let scripts = |_: &str| json!({ "prepare": print_script("compiling") });
+    let quiet = workspace_with_scripts(&registry, scripts);
+    let debug = workspace_with_scripts(&registry, scripts);
+    let shown = |args: &[&str], project: &Project| {
+        let output = project.craft().args(args).assert().success();
+        let output = output.get_output();
+        let count = |stream: &[u8]| {
+            String::from_utf8_lossy(stream)
+                .matches("compiling\n")
+                .count()
+        };
+        (count(&output.stdout), count(&output.stderr))
+    };
+
+    assert_eq!(shown(&["install"], &quiet), (1, 0));
+    assert_eq!(shown(&["--debug", "install"], &debug), (1, 3));
+}
+
+#[test]
+fn members_in_a_cycle_run_their_scripts() {
+    let registry = MockRegistry::start();
+    let project = workspace_with_scripts(&registry, |name| json!({ "prepare": log_script(name) }));
+    let mut utils = json_file(&project, "packages/utils/package.json");
+    utils["dependencies"] = json!({ "ui": "workspace:*" });
+    project.write_file("packages/utils/package.json", &utils.to_string());
+
+    project.craft().arg("install").assert().success();
+
+    let ran = project.read_file("ran.txt");
+    let mut names: Vec<&str> = ran.lines().collect();
+    names[..2].sort();
+    assert_eq!(names, ["ui", "utils", "web", "repo"]);
+}
+
+#[test]
+fn a_bin_built_by_a_member_runs_in_its_dependents() {
+    let registry = MockRegistry::start();
+    let project = workspace_with_scripts(&registry, |name| match name {
+        "ui" => json!({ "prepare": "node build.js" }),
+        "web" => json!({ "prepare": "ui > built-with.txt" }),
+        _ => json!({}),
+    });
+    let mut ui = json_file(&project, "packages/ui/package.json");
+    ui["bin"] = json!("dist/cli.js");
+    project.write_file("packages/ui/package.json", &ui.to_string());
+    project.write_file(
+        "packages/ui/build.js",
+        r##"const fs = require('fs');
+fs.mkdirSync('dist');
+fs.writeFileSync('dist/cli.js', "#!/usr/bin/env node\nconsole.log('ui ran');\n");
+"##,
+    );
+
+    project.craft().arg("install").assert().success();
+
+    assert_eq!(project.read_file("apps/web/built-with.txt"), "ui ran\n");
+}
+
 /// Writes a script that prints `text`, marked executable as build tools do for bins.
 fn write_executable(project: &Project, path: &str, text: &str) {
     project.write_file(
@@ -3022,6 +3385,11 @@ fn write_executable(project: &Project, path: &str, text: &str) {
         let permissions = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(project.path().join(path), permissions).expect("make executable");
     }
+}
+
+fn write_lib(project: &Project, dir: &str, name: &str) {
+    let manifest = json!({ "name": name, "version": "1.0.0" });
+    project.write_file(&format!("{dir}/package.json"), &manifest.to_string());
 }
 
 fn remove_dir(project: &Project, dir: &str) {

@@ -65,7 +65,7 @@ pub(crate) async fn save_manifest_and_lockfile(
 }
 
 /// Writes the project's package.json and craft.lock. When craft.lock can't be written, package.json
-/// gets its old content back.
+/// gets its old content back; if that fails too, the error says so.
 pub(crate) async fn save_both(
     context: &Context,
     manifest: &ProjectManifest,
@@ -75,8 +75,14 @@ pub(crate) async fn save_both(
     let original = tokio::fs::read(&manifest_path).await?;
     manifest.save().await?;
     if let Err(error) = lockfile.save(&context.root).await {
-        fsutil::write_if_changed(&manifest_path, &original).await?;
-        return Err(error);
+        return Err(
+            match fsutil::write_if_changed(&manifest_path, &original).await {
+                Ok(_) => error,
+                Err(restore_error) => error.context(format!(
+                    "package.json has changed but craft.lock has not: {restore_error}"
+                )),
+            },
+        );
     }
     Ok(())
 }
@@ -456,6 +462,32 @@ mod tests {
                 LockUse::Fresh
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_failed_restore_keeps_the_error_that_made_it_necessary() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let (project, real_manifest) = (temp.path().join("app"), temp.path().join("package.json"));
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(&real_manifest, "{}").unwrap();
+        symlink(&real_manifest, project.join("package.json")).unwrap();
+        let mut manifest = ProjectManifest::open(&real_manifest).await.unwrap();
+        manifest.set_dependency(DependencySection::Dependencies, "react", "^19");
+        let context = Context::new(project.clone(), temp.path().join(".craft"), false);
+        let set_mode = |mode| {
+            std::fs::set_permissions(&project, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o555);
+        let error = save_both(&context, &manifest, &lockfile(&[])).await;
+        set_mode(0o755);
+
+        let message = format!("{:#}", error.unwrap_err());
+        assert!(message.contains("package.json has changed"), "{message}");
+        assert!(message.contains("failed to write"), "{message}");
+        assert!(message.contains("craft.lock"), "{message}");
     }
 
     fn react(specifier: &str) -> InstallPackage {

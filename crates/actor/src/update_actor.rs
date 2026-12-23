@@ -94,9 +94,8 @@ impl Actor<UpdatePayload> for UpdateActor {
             .into_graph()
             .await?;
         LinkerPipe::new(&self.context, graph.clone()).run().await?;
-        let root_manifest = active.root_manifest()?;
-        let policy = script_policy(root_manifest, false);
-        run_install_scripts(&self.context, graph.clone(), root_manifest, &policy, false).await?;
+        let policy = script_policy(active.root_manifest()?, false);
+        run_install_scripts(&self.context, graph.clone(), &active, &policy, false).await?;
 
         let mut specifiers = active.specifiers();
         let mut is_manifest_changed = false;

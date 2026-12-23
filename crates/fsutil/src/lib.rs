@@ -7,7 +7,7 @@ mod protect;
 mod shims;
 mod write;
 
-pub use bins::{bin_command, bin_names, bin_target, link_bin, remove_bin};
+pub use bins::{bin_command, bin_names, bin_target, link_bin, make_executable, remove_bin};
 pub use copy::{import_dir, replace_with_copy};
 pub use links::{
     ensure_dir, ensure_real_dir, force_symlink_dir, normalize_lexically, read_link_resolved,

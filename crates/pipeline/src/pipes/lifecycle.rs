@@ -1,11 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 use anyhow::Context as _;
 use contract::{Context, Pipeline, Result, ScriptError};
 use futures::stream::{self, StreamExt};
+use lockfile::ROOT_IMPORTER;
+use package::{PackageJson, ProjectGraph, Workspace, WorkspacePackage};
 use process::{Process, ScriptPackage};
 use resolver::{ArtifactSource, DependencyKind, NodeId, ResolutionGraph, ResolvedNode};
 
+use super::bins::package_bins;
 use super::virtual_store::VirtualStore;
 
 const SCRIPT_CONCURRENCY: usize = 8;
@@ -105,26 +109,14 @@ impl LifecyclePipe {
             version: Some(&node.artifact.version),
             manifest_path: &manifest_path,
         };
-        for (event, script) in scripts {
-            debug::info!("Running {event} of {node_id}: {script}");
-            let (code, output) = Process::shell(script)
-                .lifecycle(event, script)
-                .script_env(&package_dir, &self.context.invocation_dir, &package)?
-                .run_captured()
-                .await?;
-            if self.context.debug {
-                eprint!("{output}");
-            }
-            if code != 0 {
-                return Err(ScriptError::InstallFailed {
-                    package: node_id.to_string(),
-                    event: event.to_string(),
-                    code,
-                    output,
-                }
-                .into());
-            }
-        }
+        run_captured(
+            &self.context,
+            node_id.as_str(),
+            &package_dir,
+            &package,
+            scripts,
+        )
+        .await?;
 
         fsutil::write_if_changed(&self.store.built_marker(node_id, &node.artifact), b"").await?;
         self.context
@@ -198,7 +190,7 @@ impl Pipeline<LifecycleReport> for LifecyclePipe {
 
 /// The package.json shipped inside the installed package: registry metadata may leave
 /// `scripts` out, the package itself never does.
-fn installed_manifest(package_dir: &std::path::Path) -> Option<package::PackageJson> {
+fn installed_manifest(package_dir: &Path) -> Option<PackageJson> {
     let content = std::fs::read_to_string(package_dir.join("package.json")).ok()?;
     serde_json::from_str(&content).ok()
 }
@@ -264,12 +256,123 @@ fn depth_of<'g>(
     depth
 }
 
+/// Runs `scripts` one after the other in `dir`, showing their output only when one fails or craft
+/// is debugging. `label` names the package in the error.
+async fn run_captured(
+    context: &Context,
+    label: &str,
+    dir: &Path,
+    package: &ScriptPackage<'_>,
+    scripts: &[(String, String)],
+) -> Result<()> {
+    for (event, script) in scripts {
+        debug::info!("Running {event} of {label}: {script}");
+        let (code, output) = Process::shell(script)
+            .lifecycle(event, script)
+            .script_env(dir, &context.invocation_dir, package)?
+            .run_captured()
+            .await?;
+        if context.debug {
+            eprint!("{output}");
+        }
+        if code != 0 {
+            return Err(ScriptError::InstallFailed {
+                package: label.to_string(),
+                event: event.clone(),
+                code,
+                output,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Runs the install lifecycle of every workspace package but the root, dependencies before their
+/// dependents. When one fails, the others of its level still finish.
+pub async fn run_member_scripts(context: &Context, workspace: &Workspace) -> Result<()> {
+    let has_scripts =
+        members(workspace).any(|member| !project_scripts(&member.manifest).is_empty());
+    if !has_scripts {
+        return Ok(());
+    }
+
+    context
+        .reporter
+        .status("Running scripts of workspace packages");
+    let graph = ProjectGraph::new(workspace);
+    for level in graph.levels() {
+        let level: Vec<&WorkspacePackage> = members(workspace)
+            .filter(|member| level.contains(&member.dir))
+            .collect();
+        let runs: Vec<_> = level
+            .iter()
+            .map(|member| async move {
+                let result = run_scripts_of(context, workspace, member).await;
+                (member.dir.as_str(), result)
+            })
+            .collect();
+        let results: BTreeMap<&str, Result<()>> = stream::iter(runs)
+            .buffer_unordered(SCRIPT_CONCURRENCY)
+            .collect()
+            .await;
+        results.into_values().collect::<Result<()>>()?;
+
+        let used = level
+            .into_iter()
+            .filter(|member| !graph.dependents(&member.dir).is_empty());
+        for member in used {
+            make_bins_executable(workspace, member).await;
+        }
+    }
+    Ok(())
+}
+
+async fn run_scripts_of(
+    context: &Context,
+    workspace: &Workspace,
+    member: &WorkspacePackage,
+) -> Result<()> {
+    let dir = workspace.dir_of(member);
+    let manifest_path = dir.join("package.json");
+    let package = ScriptPackage {
+        name: member.manifest.name.as_deref(),
+        version: member.manifest.version.as_deref(),
+        manifest_path: &manifest_path,
+    };
+    let scripts = project_scripts(&member.manifest);
+    run_captured(context, &member.dir, &dir, &package, &scripts).await
+}
+
+/// Linking made the bins that existed executable; a script may have built the others since.
+async fn make_bins_executable(workspace: &Workspace, member: &WorkspacePackage) {
+    let dir = workspace.dir_of(member);
+    for bin in package_bins(member.display_name(), &member.manifest, &dir).into_values() {
+        fsutil::make_executable(&dir.join(bin)).await;
+    }
+}
+
+fn members(workspace: &Workspace) -> impl Iterator<Item = &WorkspacePackage> {
+    workspace
+        .packages
+        .values()
+        .filter(|package| package.dir != ROOT_IMPORTER)
+}
+
+/// The scripts installing runs for a package of the user's own, in order.
+fn project_scripts(manifest: &PackageJson) -> Vec<(String, String)> {
+    ["preinstall", "install", "postinstall", "prepare"]
+        .into_iter()
+        .filter_map(|event| {
+            let script = manifest.scripts.as_ref()?.get(event)?;
+            Some((event.to_string(), script.clone()))
+        })
+        .collect()
+}
+
 /// Runs the install lifecycle (`preinstall`, `install`, `postinstall`, `prepare`) of the project,
 /// or of a workspace's root, with its output shown, as npm does after installing dependencies.
-pub async fn run_project_scripts(context: &Context, manifest: &package::PackageJson) -> Result<()> {
-    let Some(scripts) = &manifest.scripts else {
-        return Ok(());
-    };
+pub async fn run_project_scripts(context: &Context, manifest: &PackageJson) -> Result<()> {
     let manifest_path = context.root.join("package.json");
     let package = ScriptPackage {
         name: manifest.name.as_deref(),
@@ -277,21 +380,14 @@ pub async fn run_project_scripts(context: &Context, manifest: &package::PackageJ
         manifest_path: &manifest_path,
     };
 
-    for event in ["preinstall", "install", "postinstall", "prepare"] {
-        let Some(script) = scripts.get(event) else {
-            continue;
-        };
-        let code = Process::shell(script)
-            .lifecycle(event, script)
+    for (event, script) in project_scripts(manifest) {
+        let code = Process::shell(&script)
+            .lifecycle(&event, &script)
             .script_env(&context.root, &context.invocation_dir, &package)?
             .run()
             .await?;
         if code != 0 {
-            return Err(ScriptError::Failed {
-                name: event.to_string(),
-                code,
-            }
-            .into());
+            return Err(ScriptError::Failed { name: event, code }.into());
         }
     }
     Ok(())
@@ -300,7 +396,6 @@ pub async fn run_project_scripts(context: &Context, manifest: &package::PackageJ
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lockfile::ROOT_IMPORTER;
     use resolver::{Edge, EdgeTarget, GraphImporter, ResolvedArtifact};
 
     fn node(dependencies: &[(&str, DependencyKind)]) -> ResolvedNode {

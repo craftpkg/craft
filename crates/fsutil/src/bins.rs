@@ -11,6 +11,12 @@ pub async fn link_bin(source: &Path, link: &Path) -> io::Result<()> {
     platform::link_bin(source, link).await.at("link bin", link)
 }
 
+/// Lets the bin file `source` be run directly. [`link_bin`] does this too, but only for a file that
+/// already exists.
+pub async fn make_executable(source: &Path) {
+    platform::make_executable(source).await;
+}
+
 /// The file the bin at `link` runs, as an absolute path; `None` when `link` isn't a bin.
 pub async fn bin_target(link: &Path) -> Option<PathBuf> {
     platform::bin_target(link).await
@@ -55,11 +61,15 @@ mod platform {
 
     pub(super) async fn link_bin(source: &Path, link: &Path) -> io::Result<()> {
         force_symlink(&relative_target(link, source), link, LinkKind::File).await?;
+        make_executable(source).await;
+        Ok(())
+    }
+
+    pub(super) async fn make_executable(source: &Path) {
         if let Ok(metadata) = fs::metadata(source).await {
             let mode = metadata.permissions().mode() | 0o111;
             let _ = fs::set_permissions(source, std::fs::Permissions::from_mode(mode)).await;
         }
-        Ok(())
     }
 
     pub(super) async fn bin_target(link: &Path) -> Option<PathBuf> {
@@ -109,6 +119,8 @@ mod platform {
         write_if_changed_inner(link, shims::sh(&target, program).as_bytes()).await?;
         Ok(())
     }
+
+    pub(super) async fn make_executable(_source: &Path) {}
 
     pub(super) async fn bin_target(link: &Path) -> Option<PathBuf> {
         let shim = tokio::fs::read_to_string(link.with_extension("cmd"))

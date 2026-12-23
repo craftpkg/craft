@@ -1,8 +1,9 @@
 use contract::{Context, Pipeline, Result};
 use package::PackageJson;
-use pipeline::{LifecyclePipe, ScriptPolicy, run_project_scripts};
+use pipeline::{LifecyclePipe, ScriptPolicy, run_member_scripts, run_project_scripts};
 use resolver::ResolutionGraph;
 
+use crate::active_workspace::ActiveWorkspace;
 use crate::summary::packages;
 
 /// Dependencies may run install scripts only when package.json lists them in
@@ -15,11 +16,11 @@ pub(crate) fn script_policy(package_json: &PackageJson, ignore_scripts: bool) ->
 }
 
 /// Runs trusted dependencies' install scripts, reports the ones skipped, then (for a full
-/// install) the project's own lifecycle scripts.
+/// install) the lifecycle scripts of the workspace's packages, the root's last.
 pub(crate) async fn run_install_scripts(
     context: &Context,
     graph: ResolutionGraph,
-    package_json: &PackageJson,
+    active: &ActiveWorkspace,
     policy: &ScriptPolicy,
     include_project: bool,
 ) -> Result<()> {
@@ -42,7 +43,8 @@ pub(crate) async fn run_install_scripts(
 
     let runs_project_scripts = include_project && !policy.ignore_scripts;
     if runs_project_scripts {
-        run_project_scripts(context, package_json).await?;
+        run_member_scripts(context, &active.workspace).await?;
+        run_project_scripts(context, active.root_manifest()?).await?;
     }
     Ok(())
 }
