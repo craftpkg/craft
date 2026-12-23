@@ -43,9 +43,8 @@ impl Actor<DlxPayload> for DlxActor {
         let dir = self.prepare_dir(literal, &package.name, &spec).await?;
 
         let install_context = Context {
-            cwd: dir.clone(),
             reporter: Reporter::new(OutputMode::Silent),
-            ..self.context.clone()
+            ..self.context.clone().standalone_at(dir.clone())
         };
         InstallActor::with(install_context, InstallOptions::default())
             .run()
@@ -102,14 +101,18 @@ impl DlxActor {
             manifest_path: &manifest_path,
         };
         let dlx_bins = dir.join("node_modules").join(".bin");
-        let inherited = script_path(&self.context.cwd)?;
+        let inherited = script_path(&self.context.invocation_dir)?;
         let path = std::env::join_paths(
             std::iter::once(dlx_bins).chain(std::env::split_paths(&inherited)),
         )?;
 
         let code = Process::new(bin)
             .args(&self.payload.args)
-            .script_env(&self.context.cwd, &self.context.cwd, &package)?
+            .script_env(
+                &self.context.invocation_dir,
+                &self.context.invocation_dir,
+                &package,
+            )?
             .env("PATH", path)
             .run()
             .await?;

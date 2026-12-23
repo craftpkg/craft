@@ -34,10 +34,10 @@ impl Actor<UpdatePayload> for UpdateActor {
 
     async fn run(&self) -> Result<()> {
         let started = Instant::now();
-        let package_json_path = self.context.package_json_path();
+        let package_json_path = self.context.project_package_json();
         let package_json = PackageJson::from_file(&package_json_path).await?;
         let mut manifest = ProjectManifest::open(&package_json_path).await?;
-        let lockfile = Lockfile::load(&self.context.cwd).await?;
+        let lockfile = Lockfile::load(&self.context.project).await?;
         let declared = manifest_packages(&package_json);
 
         let unknown: Vec<&String> = self

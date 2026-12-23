@@ -388,6 +388,7 @@ dependencies = [
  "debug",
  "fsutil",
  "manager",
+ "package",
  "predicates",
  "progress",
  "serde_json",

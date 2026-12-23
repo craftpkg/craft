@@ -41,11 +41,11 @@ impl Actor<AddActorPayload> for AddPackageActor {
     /// so the result is a complete install that pruning can trust.
     async fn run(&self) -> contract::Result<()> {
         let started = Instant::now();
-        let package_json_path = self.context.package_json_path();
+        let package_json_path = self.context.project_package_json();
         let mut manifest = ProjectManifest::open(&package_json_path).await?;
         let package_json = PackageJson::from_file(&package_json_path).await?;
 
-        let lockfile = Lockfile::load(&self.context.cwd).await?;
+        let lockfile = Lockfile::load(&self.context.project).await?;
         let added: Vec<InstallPackage> = self
             .payload
             .packages

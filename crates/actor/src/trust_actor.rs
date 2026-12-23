@@ -15,7 +15,7 @@ impl Actor<Vec<String>> for TrustActor {
     }
 
     async fn run(&self) -> Result<()> {
-        let mut manifest = ProjectManifest::open(&self.context.package_json_path()).await?;
+        let mut manifest = ProjectManifest::open(&self.context.project_package_json()).await?;
         if manifest.trust(&self.packages) {
             manifest.save().await?;
         }

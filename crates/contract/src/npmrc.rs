@@ -89,9 +89,11 @@ impl Default for RegistryConfig {
 }
 
 impl RegistryConfig {
-    /// Reads `~/.npmrc` (or `NPM_CONFIG_USERCONFIG`) then `<project>/.npmrc`, each overriding
-    /// the last, then `npm_config_*` variables; `${VAR}` in values is taken from `env`.
+    /// Reads `~/.npmrc` (or `NPM_CONFIG_USERCONFIG`), then the workspace root's `.npmrc`, then
+    /// the project's, each overriding the last, then `npm_config_*` variables; `${VAR}` in values
+    /// is taken from `env`.
     pub fn load(
+        workspace_root: &Path,
         project_dir: &Path,
         user_home: Option<&Path>,
         env: &HashMap<String, String>,
@@ -100,7 +102,11 @@ impl RegistryConfig {
         let user_config = env_value(env, "npm_config_userconfig")
             .map(PathBuf::from)
             .or_else(|| user_home.map(|home| home.join(".npmrc")));
-        for path in user_config.iter().chain([&project_dir.join(".npmrc")]) {
+        let mut project_configs = vec![workspace_root.join(".npmrc")];
+        if project_dir != workspace_root {
+            project_configs.push(project_dir.join(".npmrc"));
+        }
+        for path in user_config.iter().chain(&project_configs) {
             if let Ok(content) = std::fs::read_to_string(path) {
                 config.apply_npmrc(&content, env);
             }
@@ -419,12 +425,40 @@ mod tests {
             "https://env.example.com/".to_string(),
         )]);
 
-        let config = RegistryConfig::load(project.path(), Some(home.path()), &env);
+        let config = RegistryConfig::load(project.path(), project.path(), Some(home.path()), &env);
 
         assert_eq!(config.default_registry, "https://env.example.com");
         assert_eq!(
             config.registry_for("@acme/ui"),
             "https://project-acme.example.com"
+        );
+    }
+
+    #[test]
+    fn test_project_npmrc_overrides_the_workspace_root() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("packages/ui");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            root.path().join(".npmrc"),
+            "@acme:registry=https://root-acme.example.com\n@corp:registry=https://root-corp.example.com\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".npmrc"),
+            "@acme:registry=https://ui-acme.example.com\n",
+        )
+        .unwrap();
+
+        let config = RegistryConfig::load(root.path(), &project, None, &HashMap::new());
+
+        assert_eq!(
+            config.registry_for("@acme/button"),
+            "https://ui-acme.example.com"
+        );
+        assert_eq!(
+            config.registry_for("@corp/theme"),
+            "https://root-corp.example.com"
         );
     }
 

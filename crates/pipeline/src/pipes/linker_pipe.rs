@@ -28,7 +28,7 @@ pub struct LinkerPipe {
 impl LinkerPipe {
     pub fn new(context: &Context, graph: ResolutionGraph) -> Self {
         Self {
-            store: VirtualStore::new(&context.node_modules_dir()),
+            store: VirtualStore::new(&context.project_node_modules()),
             context: context.clone(),
             graph,
         }
@@ -202,7 +202,7 @@ impl LinkerPipe {
     /// Links within the project are relative, so the project can be moved; links to `link:`
     /// targets elsewhere stay absolute.
     async fn link_dir(&self, target: &Path, link: &Path) -> Result<()> {
-        let is_inside_node_modules = target.starts_with(self.context.node_modules_dir());
+        let is_inside_node_modules = target.starts_with(self.context.project_node_modules());
         let link_target = if is_inside_node_modules {
             fsutil::relative_target(link, target)
         } else {
@@ -216,7 +216,7 @@ impl LinkerPipe {
 
 impl Pipeline<()> for LinkerPipe {
     async fn run(&self) -> Result<()> {
-        let node_modules = &self.context.node_modules_dir();
+        let node_modules = &self.context.project_node_modules();
         let is_fresh = !node_modules.exists();
         fsutil::ensure_dir(node_modules).await?;
         self.context

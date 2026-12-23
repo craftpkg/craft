@@ -25,7 +25,7 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
     }
 
     async fn run(&self) -> Result<()> {
-        let node_modules = self.context.node_modules_dir();
+        let node_modules = self.context.project_node_modules();
 
         for package_name in &self.payload.packages {
             for bin_name in remove_bins(&node_modules, package_name).await? {
@@ -41,7 +41,7 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
         }
         prune_node_modules(&node_modules).await?;
 
-        let package_json_path = self.context.package_json_path();
+        let package_json_path = self.context.project_package_json();
         if !package_json_path.exists() {
             return Ok(());
         }
@@ -76,15 +76,15 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
 impl RemovePackageActor {
     /// Drops the packages and whatever only they needed from `craft.lock`, without resolving.
     async fn remove_from_lockfile(&self) -> Result<()> {
-        let Some(mut lockfile) = Lockfile::load(&self.context.cwd).await? else {
+        let Some(mut lockfile) = Lockfile::load(&self.context.project).await? else {
             return Ok(());
         };
         let before = lockfile.clone();
         for package_name in &self.payload.packages {
             lockfile.remove_dependency(package_name);
         }
-        lockfile.save(&self.context.cwd).await?;
-        let package_json = PackageJson::from_file(&self.context.package_json_path()).await?;
+        lockfile.save(&self.context.project).await?;
+        let package_json = PackageJson::from_file(&self.context.project_package_json()).await?;
         let policy = script_policy(&package_json, false);
         let mode = InstallMode {
             policy: &policy,

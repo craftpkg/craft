@@ -26,7 +26,7 @@ impl Actor<InspectPayload> for InspectActor {
     }
 
     async fn run(&self) -> Result<()> {
-        let lockfile = Lockfile::load(&self.context.cwd)
+        let lockfile = Lockfile::load(&self.context.project)
             .await?
             .ok_or(LockfileError::Missing)?;
         let lines = match &self.payload {

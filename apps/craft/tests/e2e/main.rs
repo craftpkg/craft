@@ -15,3 +15,4 @@ mod remove;
 mod run;
 mod scripts;
 mod sources;
+mod workspaces;

@@ -25,8 +25,8 @@ impl Actor<()> for OutdatedActor {
     }
 
     async fn run(&self) -> Result<()> {
-        let package_json = PackageJson::from_file(&self.context.package_json_path()).await?;
-        let lockfile = Lockfile::load(&self.context.cwd)
+        let package_json = PackageJson::from_file(&self.context.project_package_json()).await?;
+        let lockfile = Lockfile::load(&self.context.project)
             .await?
             .ok_or(LockfileError::Missing)?;
         let resolver = Resolver::new(&self.context);

@@ -54,7 +54,7 @@ impl Resolver {
     pub async fn resolve(&self, package: &InstallPackage) -> Result<ResolvedArtifact> {
         let spec = DependencySpec::parse(&package.name, package.version.as_deref())?;
         let requested_name = package.version.is_some().then_some(package.name.as_str());
-        let base_dir = package.base_dir.as_deref().unwrap_or(&self.context.cwd);
+        let base_dir = package.base_dir.as_deref().unwrap_or(&self.context.project);
 
         match &spec {
             DependencySpec::Registry { name, requirement }

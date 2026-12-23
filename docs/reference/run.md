@@ -13,7 +13,7 @@ Takes the [global options](./cli#global-options).
 `craft run <name>` runs, in order of preference:
 
 1. the script `<name>` in `package.json`;
-2. otherwise, the bin `<name>` from the nearest `node_modules/.bin`, searching the current directory and its parents.
+2. otherwise, the bin `<name>` from the nearest `node_modules/.bin`, searching the current directory and its parents. A bin runs in the current directory.
 
 Otherwise it fails, listing the scripts there are:
 
@@ -39,7 +39,7 @@ craft run show 'a; echo hacked'      # one argument; the echo never runs
 
 ## Environment
 
-Scripts run in a shell (`sh -c` on macOS and Linux, `cmd /d /s /c` on [Windows](/guide/windows#scripts-run-in-cmd)) in the project directory, with:
+Scripts run in a shell (`sh -c` on macOS and Linux, `cmd /d /s /c` on [Windows](/guide/windows#scripts-run-in-cmd)) in the project directory, the nearest one with a `package.json`, even when craft runs from a subdirectory. They get:
 
 | Variable | Value |
 | --- | --- |

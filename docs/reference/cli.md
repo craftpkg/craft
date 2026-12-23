@@ -29,6 +29,10 @@ Any other word runs the script of that name, or else the dependency bin of that 
 
 With no command, craft runs `craft install`.
 
+## Which project
+
+craft acts on the nearest directory with a `package.json`, looking in the current directory and then its parents, so every command works from anywhere inside a project: `craft install` in `src/components` installs the project above it. Scripts run in that project directory, and bins run in the directory you started craft from. [`craft init`](./init) is the exception: it always creates `package.json` in the current directory.
+
 ## Global options
 
 These work with every command, before or after it.

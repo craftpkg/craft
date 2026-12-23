@@ -8,6 +8,7 @@ cli = { path = "../../crates/cli" }
 manager = { path = "../../crates/manager" }
 contract = { path = "../../crates/contract" }
 debug = { path = "../../crates/debug" }
+package = { path = "../../crates/package" }
 progress = { path = "../../crates/progress" }
 anyhow = "1.0"
 

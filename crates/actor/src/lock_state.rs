@@ -22,8 +22,8 @@ pub(crate) async fn save_lockfile(
     specifiers: &HashMap<String, String>,
     mode: &InstallMode<'_>,
 ) -> Result<Lockfile> {
-    let lockfile = lockfile_from_graph(graph, specifiers, &context.cwd);
-    lockfile.save(&context.cwd).await?;
+    let lockfile = lockfile_from_graph(graph, specifiers, &context.project);
+    lockfile.save(&context.project).await?;
     mark_installed(context, &lockfile, mode).await?;
     Ok(lockfile)
 }
@@ -154,7 +154,7 @@ fn locked_entry<'a>(
 /// entirely.
 fn installed_state_path(context: &Context) -> std::path::PathBuf {
     context
-        .node_modules_dir()
+        .project_node_modules()
         .join(VIRTUAL_STORE_DIR)
         .join(INSTALLED_STATE)
 }

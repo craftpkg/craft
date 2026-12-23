@@ -54,7 +54,7 @@ pub struct LifecyclePipe {
 impl LifecyclePipe {
     pub fn new(context: &Context, graph: ResolutionGraph, policy: ScriptPolicy) -> Self {
         Self {
-            store: VirtualStore::new(&context.node_modules_dir()),
+            store: VirtualStore::new(&context.project_node_modules()),
             context: context.clone(),
             graph,
             policy,
@@ -109,7 +109,7 @@ impl LifecyclePipe {
             debug::info!("Running {event} of {node_id}: {script}");
             let (code, output) = Process::shell(script)
                 .lifecycle(event, script)
-                .script_env(&package_dir, &self.context.cwd, &package)?
+                .script_env(&package_dir, &self.context.invocation_dir, &package)?
                 .run_captured()
                 .await?;
             if self.context.debug {
@@ -264,7 +264,7 @@ pub async fn run_project_scripts(context: &Context, manifest: &package::PackageJ
     let Some(scripts) = &manifest.scripts else {
         return Ok(());
     };
-    let manifest_path = context.package_json_path();
+    let manifest_path = context.project_package_json();
     let package = ScriptPackage {
         name: manifest.name.as_deref(),
         version: manifest.version.as_deref(),
@@ -277,7 +277,7 @@ pub async fn run_project_scripts(context: &Context, manifest: &package::PackageJ
         };
         let code = Process::shell(script)
             .lifecycle(event, script)
-            .script_env(&context.cwd, &context.cwd, &package)?
+            .script_env(&context.project, &context.invocation_dir, &package)?
             .run()
             .await?;
         if code != 0 {

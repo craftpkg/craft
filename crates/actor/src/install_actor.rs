@@ -38,10 +38,10 @@ impl Actor<InstallOptions> for InstallActor {
     async fn run(&self) -> Result<()> {
         let started = Instant::now();
         if self.options.clean {
-            fsutil::remove_entry(&self.context.node_modules_dir()).await?;
+            fsutil::remove_entry(&self.context.project_node_modules()).await?;
         }
-        let package_json = PackageJson::from_file(&self.context.package_json_path()).await?;
-        let lockfile = Lockfile::load(&self.context.cwd).await?;
+        let package_json = PackageJson::from_file(&self.context.project_package_json()).await?;
+        let lockfile = Lockfile::load(&self.context.project).await?;
         let policy = script_policy(&package_json, self.options.ignore_scripts);
         let mode = InstallMode {
             policy: &policy,
