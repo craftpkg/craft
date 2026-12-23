@@ -1,8 +1,9 @@
 use contract::{Actor, Context, LockfileError, Result};
 use lockfile::{Lockfile, ROOT_IMPORTER};
-use package::{DependencySpec, InstallPackage, PackageJson};
+use package::{DependencySpec, InstallPackage};
 use resolver::Resolver;
 
+use crate::active_workspace::ActiveWorkspace;
 use crate::install_actor::manifest_packages;
 
 /// Lists direct registry dependencies whose locked version is behind what their specifier
@@ -25,14 +26,15 @@ impl Actor<()> for OutdatedActor {
     }
 
     async fn run(&self) -> Result<()> {
-        let package_json = PackageJson::from_file(&self.context.project_package_json()).await?;
+        let active = ActiveWorkspace::load(&self.context)?;
+        active.warn_about_ignored_npmrc(&self.context);
         let lockfile = Lockfile::load(&self.context.root)
             .await?
             .ok_or(LockfileError::Missing)?;
         let resolver = Resolver::new(&self.context);
 
         let mut rows = Vec::new();
-        for package in manifest_packages(&package_json) {
+        for package in manifest_packages(active.target_manifest()?) {
             let Some(spec) = package.version.clone() else {
                 continue;
             };

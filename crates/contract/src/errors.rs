@@ -146,6 +146,9 @@ pub enum LockfileError {
         "craft.lock has lockfileVersion {found}, but this craft reads up to {supported}; upgrade craft"
     )]
     UnsupportedVersion { found: u32, supported: u32 },
+
+    #[error("{path} is inside the workspace at {root}; remove it")]
+    Stray { path: String, root: String },
 }
 
 #[derive(Error, Debug)]

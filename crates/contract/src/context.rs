@@ -72,12 +72,8 @@ impl Context {
     pub fn from_env(location: Location, debug: bool) -> Result<Self> {
         let user_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
         let env: HashMap<String, String> = std::env::vars().collect();
-        let registry = RegistryConfig::load(
-            &location.root,
-            &location.project,
-            user_home.as_deref().map(Path::new),
-            &env,
-        );
+        let registry =
+            RegistryConfig::load(&location.root, user_home.as_deref().map(Path::new), &env);
         let craft_home = resolve_craft_home(std::env::var_os(CRAFT_HOME), user_home)?;
         let platform = HostPlatform::detect().with_overrides(
             std::env::var(CRAFT_OS).ok(),

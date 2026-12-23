@@ -46,6 +46,7 @@ impl Actor<AddActorPayload> for AddPackageActor {
         let package_json_path = self.context.project_package_json();
         let mut manifest = ProjectManifest::open(&package_json_path).await?;
         let active = ActiveWorkspace::load(&self.context)?;
+        active.warn_about_ignored_npmrc(&self.context);
 
         let lockfile = Lockfile::load(&self.context.root).await?;
         let added: Vec<InstallPackage> = self
@@ -109,6 +110,7 @@ impl Actor<AddActorPayload> for AddPackageActor {
         let mode = InstallMode {
             policy: &policy,
             production: false,
+            kept_dev: Vec::new(),
         };
         let installed_lockfile = save_lockfile(&self.context, &graph, &specifiers, &mode).await?;
         report_changes(&self.context, lockfile.as_ref(), &installed_lockfile);

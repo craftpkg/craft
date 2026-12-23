@@ -98,6 +98,7 @@ impl RemovePackageActor {
         let mode = InstallMode {
             policy: &policy,
             production: false,
+            kept_dev: Vec::new(),
         };
         mark_installed(&self.context, &lockfile, &mode).await?;
         report_changes(&self.context, Some(&before), &lockfile);

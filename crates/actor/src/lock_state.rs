@@ -1,19 +1,23 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use contract::{Context, Result};
+use contract::{Context, Result, WorkspaceError};
 use lockfile::{Importer, LockedDependency, LockedSource, Lockfile, ROOT_IMPORTER};
 use node_semver::Version;
-use package::{DependencySection, InstallPackage, LockUse, PackageJson, Workspace};
+use package::{DependencySection, InstallPackage, LockUse, Workspace, WorkspacePackage};
 use pipeline::{INSTALLED_STATE, ScriptPolicy, Specifiers, VIRTUAL_STORE_DIR, lockfile_from_graph};
 use resolver::ResolutionGraph;
 
+use crate::active_workspace::installed_dependencies;
 use crate::install_actor::manifest_packages;
 
 /// Besides the lockfile, what decides whether `node_modules` is current: which install scripts
-/// may run, and whether dev dependencies were left out.
+/// may run, and which dev dependencies were left out.
 pub(crate) struct InstallMode<'a> {
     pub policy: &'a ScriptPolicy,
     pub production: bool,
+    /// What a production install keeps although it is a dev dependency, as `<member>: <name>`.
+    /// Not visible in craft.lock, which doesn't record a member's peers.
+    pub kept_dev: Vec<String>,
 }
 
 /// Records `graph` in craft.lock and marks `node_modules` as matching it.
@@ -42,8 +46,13 @@ pub(crate) async fn mark_installed(
 /// The lockfile plus the install mode: changing any of them means the next install has work.
 fn installed_state(lockfile: &Lockfile, mode: &InstallMode<'_>) -> Result<String> {
     let omitted = if mode.production { "omit: dev\n" } else { "" };
+    let kept: String = mode
+        .kept_dev
+        .iter()
+        .map(|dependency| format!("keep: {dependency}\n"))
+        .collect();
     Ok(format!(
-        "{}{}\n{omitted}",
+        "{}{}\n{omitted}{kept}",
         lockfile.render()?,
         mode.policy.describe()
     ))
@@ -92,13 +101,14 @@ pub(crate) async fn is_up_to_date(
     let Some(lockfile) = lockfile else {
         return false;
     };
-    let locks_every_package = lockfile.importers.keys().eq(workspace.packages.keys());
-    let matches_manifests = locks_every_package && lock_differences(lockfile, workspace).is_empty();
+    let matches_manifests =
+        lock_differences(lockfile, workspace).is_ok_and(|differences| differences.is_empty());
     let has_directories = lockfile
         .packages
         .values()
         .any(|package| matches!(package.resolution, LockedSource::Directory { .. }));
-    let may_skip_install = matches_manifests && !has_directories;
+    let may_skip_install =
+        matches_manifests && !has_directories && has_every_node_modules(workspace, mode.production);
     if !may_skip_install {
         return false;
     }
@@ -109,61 +119,121 @@ pub(crate) async fn is_up_to_date(
     installed.is_some() && installed == current
 }
 
-/// How each package.json and its craft.lock entry disagree, one phrase per dependency. Those of
-/// workspace members start with the member's directory.
-pub(crate) fn lock_differences(lockfile: &Lockfile, workspace: &Workspace) -> Vec<String> {
-    workspace
+fn has_every_node_modules(workspace: &Workspace, production: bool) -> bool {
+    workspace.packages.values().all(|package| {
+        let needs_node_modules = !installed_dependencies(package, production).is_empty();
+        let is_missing =
+            needs_node_modules && !workspace.dir_of(package).join("node_modules").is_dir();
+        !is_missing
+    })
+}
+
+/// How the workspace and craft.lock disagree, one phrase per dependency or package, sorted by
+/// directory. Those about a member's dependencies start with its directory.
+pub(crate) fn lock_differences(lockfile: &Lockfile, workspace: &Workspace) -> Result<Vec<String>> {
+    let ids: BTreeSet<&String> = workspace
         .packages
-        .iter()
-        .flat_map(|(id, package)| {
-            let differences = importer_differences(lockfile, id, &package.manifest);
-            differences.into_iter().map(move |difference| {
-                if id == ROOT_IMPORTER {
-                    difference
-                } else {
-                    format!("{id}: {difference}")
-                }
-            })
-        })
-        .collect()
+        .keys()
+        .chain(lockfile.importers.keys())
+        .collect();
+    let mut differences = Vec::new();
+    for id in ids {
+        let is_root = id == ROOT_IMPORTER;
+        let Some(package) = workspace.packages.get(id) else {
+            differences.push(format!("{id} is not in the workspace"));
+            continue;
+        };
+        let is_new_member = !is_root && lockfile.importer(id).is_none();
+        if is_new_member {
+            differences.push(format!("{id} is not in craft.lock"));
+            continue;
+        }
+        let prefix = if is_root {
+            String::new()
+        } else {
+            format!("{id}: ")
+        };
+        let own_differences = importer_differences(lockfile, workspace, package)?;
+        differences.extend(
+            own_differences
+                .into_iter()
+                .map(|difference| format!("{prefix}{difference}")),
+        );
+    }
+    Ok(differences)
 }
 
 fn importer_differences(
     lockfile: &Lockfile,
-    importer: &str,
-    package_json: &PackageJson,
-) -> Vec<String> {
-    let packages = manifest_packages(package_json);
-    let mut differences: Vec<String> = packages
-        .iter()
-        .filter(|package| locked_entry(lockfile, importer, package).is_none())
-        .map(|package| {
-            let specifier = package.version.as_deref().unwrap_or_default();
-            let locked = locked_section(lockfile, importer, package.section())
-                .and_then(|section| section.get(&package.name));
-            match locked {
-                Some(locked) => format!(
-                    "{} ({specifier} in package.json, {} in craft.lock)",
-                    package.name, locked.specifier
-                ),
-                None => format!("{} (not in craft.lock)", package.name),
-            }
-        })
-        .collect();
+    workspace: &Workspace,
+    package: &WorkspacePackage,
+) -> Result<Vec<String>> {
+    let importer = &package.dir;
+    let dependencies = manifest_packages(&package.manifest);
+    let mut differences = Vec::new();
+    for dependency in &dependencies {
+        let difference = match locked_entry(lockfile, importer, dependency) {
+            Some(locked) => link_difference(workspace, package, dependency, locked)?,
+            None => Some(specifier_difference(lockfile, importer, dependency)),
+        };
+        differences.extend(difference);
+    }
 
     for section in DependencySection::INSTALLED {
         let Some(locked) = locked_section(lockfile, importer, section) else {
             continue;
         };
         let unlisted = locked.keys().filter(|name| {
-            !packages
+            !dependencies
                 .iter()
-                .any(|package| is_declared_in(package, name, section))
+                .any(|dependency| is_declared_in(dependency, name, section))
         });
         differences.extend(unlisted.map(|name| format!("{name} (not in package.json)")));
     }
     differences.sort();
-    differences
+    Ok(differences)
+}
+
+fn specifier_difference(
+    lockfile: &Lockfile,
+    importer: &str,
+    dependency: &InstallPackage,
+) -> String {
+    let name = &dependency.name;
+    let locked = locked_section(lockfile, importer, dependency.section())
+        .and_then(|section| section.get(name));
+    match locked {
+        Some(locked) => format!(
+            "{name} ({} in package.json, {} in craft.lock)",
+            dependency.version.as_deref().unwrap_or_default(),
+            locked.specifier
+        ),
+        None => format!("{name} (not in craft.lock)"),
+    }
+}
+
+/// Changing a member's version or name can change whether an unchanged specifier links to it.
+fn link_difference(
+    workspace: &Workspace,
+    package: &WorkspacePackage,
+    dependency: &InstallPackage,
+    locked: &LockedDependency,
+) -> Result<Option<String>> {
+    let (name, specifier) = (&dependency.name, &locked.specifier);
+    let target = match workspace.local_target(package, name, specifier) {
+        Ok(target) => target.map(|target| target.dir.as_str()),
+        Err(error) if error.is::<WorkspaceError>() => return Ok(Some(error.to_string())),
+        Err(error) => return Err(error),
+    };
+    if target == locked.local_dir() {
+        return Ok(None);
+    }
+    let source = |dir: Option<&str>| dir.unwrap_or("the registry's").to_string();
+    Ok(Some(format!(
+        "{name} ({specifier} now means {}, {} in craft.lock)",
+        source(target),
+        source(locked.local_dir())
+    )))
 }
 
 fn is_declared_in(package: &InstallPackage, name: &str, section: DependencySection) -> bool {
@@ -302,8 +372,12 @@ mod tests {
             LockUse::Pinned("react@19.1.0".to_string())
         );
         assert_eq!(
-            lock_differences(&lockfile, &workspace),
-            ["react (not in craft.lock)", "react (not in package.json)"]
+            lock_differences(&lockfile, &workspace).unwrap(),
+            [
+                "react (not in craft.lock)",
+                "react (not in package.json)",
+                "packages/a is not in the workspace",
+            ]
         );
     }
 

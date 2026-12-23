@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use anyhow::Context as _;
-use contract::{Context, Result};
+use contract::{Context, LockfileError, Result};
 use fsutil::Protection;
-use lockfile::{Lockfile, ROOT_IMPORTER};
-use package::{DependencySpec, InstallPackage, PackageJson, ProjectGraph, Workspace};
+use lockfile::{LOCKFILE_NAME, Lockfile, ROOT_IMPORTER};
+use package::{
+    DependencySpec, InstallPackage, PackageJson, ProjectGraph, Workspace, WorkspacePackage,
+};
 use pipeline::{ImporterRequest, Specifiers, protect_importer};
 use resolver::resolve_path;
 
@@ -19,9 +21,11 @@ pub(crate) struct ActiveWorkspace {
 }
 
 impl ActiveWorkspace {
-    /// Discovers the workspace, warning about problems that don't stop an install.
+    /// Discovers the workspace, warning about problems that don't stop an install. A craft.lock in
+    /// a member's directory does stop it, since only the root's is used.
     pub fn load(context: &Context) -> Result<Self> {
         let workspace = Workspace::discover(&context.root)?;
+        refuse_stray_lockfiles(&workspace)?;
         protect_sources(&workspace);
         for warning in &workspace.warnings {
             context.reporter.warn(warning);
@@ -38,6 +42,18 @@ impl ActiveWorkspace {
             .map_or(ROOT_IMPORTER, |package| &package.dir)
             .to_string();
         Ok(Self { workspace, target })
+    }
+
+    /// For commands that ask a registry: names each member's `.npmrc`, which isn't read.
+    pub fn warn_about_ignored_npmrc(&self, context: &Context) {
+        for package in members(&self.workspace) {
+            if self.workspace.dir_of(package).join(".npmrc").is_file() {
+                context.reporter.warn(format!(
+                    "ignoring {}/.npmrc: a workspace uses the .npmrc at its root",
+                    package.dir
+                ));
+            }
+        }
     }
 
     pub fn root_manifest(&self) -> Result<&PackageJson> {
@@ -57,11 +73,21 @@ impl ActiveWorkspace {
                 id: package.dir.clone(),
                 dir: self.workspace.dir_of(package),
                 manifest: package.manifest.clone(),
-                packages: manifest_packages(&package.manifest)
+                packages: installed_dependencies(package, production)
                     .into_iter()
-                    .filter(|dependency| is_installed(dependency, production))
                     .map(|dependency| with_lock_use(lockfile, &package.dir, dependency))
                     .collect(),
+            })
+            .collect()
+    }
+
+    /// The dev dependencies a production install keeps, as `<member>: <name>`.
+    pub fn kept_dev_dependencies(&self) -> Vec<String> {
+        members(&self.workspace)
+            .flat_map(|package| {
+                let kept = installed_dependencies(package, true).into_iter();
+                kept.filter(|dependency| dependency.is_dev)
+                    .map(|dependency| format!("{}: {}", package.dir, dependency.name))
             })
             .collect()
     }
@@ -100,10 +126,45 @@ pub(crate) fn protect_sources(workspace: &Workspace) {
     }
 }
 
-/// A production install leaves `devDependencies` out.
-fn is_installed(package: &InstallPackage, production: bool) -> bool {
-    let is_omitted = production && package.is_dev;
-    !is_omitted
+/// The direct dependencies of `package` that an install includes. A production install leaves
+/// `devDependencies` out, except a member's own peers: packages linking to the member load it
+/// from its folder, so it has to find them there.
+pub(crate) fn installed_dependencies(
+    package: &WorkspacePackage,
+    production: bool,
+) -> Vec<InstallPackage> {
+    let mut dependencies = manifest_packages(&package.manifest);
+    if production {
+        let is_member = package.dir != ROOT_IMPORTER;
+        let peers = package.manifest.peer_dependencies();
+        dependencies.retain(|dependency| {
+            let is_own_peer = is_member && peers.iter().any(|peer| peer.name == dependency.name);
+            let is_omitted = dependency.is_dev && !is_own_peer;
+            !is_omitted
+        });
+    }
+    dependencies
+}
+
+fn refuse_stray_lockfiles(workspace: &Workspace) -> Result<()> {
+    let stray =
+        members(workspace).find(|package| workspace.dir_of(package).join(LOCKFILE_NAME).is_file());
+    match stray {
+        Some(package) => Err(LockfileError::Stray {
+            path: format!("{}/{LOCKFILE_NAME}", package.dir),
+            root: workspace.root.display().to_string(),
+        }
+        .into()),
+        None => Ok(()),
+    }
+}
+
+/// Every package but the root.
+fn members(workspace: &Workspace) -> impl Iterator<Item = &WorkspacePackage> {
+    workspace
+        .packages
+        .values()
+        .filter(|package| package.dir != ROOT_IMPORTER)
 }
 
 fn manifest_specifiers(package_json: &PackageJson) -> HashMap<String, String> {

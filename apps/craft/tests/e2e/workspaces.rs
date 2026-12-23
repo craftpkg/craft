@@ -1357,6 +1357,490 @@ fn drops_an_unbuilt_bin_the_member_no_longer_declares() {
     assert_eq!(bins.expect("bins are readable"), ["new"]);
 }
 
+fn manifest_with(name: &str, dependencies: Value) -> Value {
+    json!({ "name": name, "dependencies": dependencies })
+}
+
+fn repo_json(dependencies: Value) -> Value {
+    json!({
+        "name": "repo",
+        "workspaces": ["apps/*", "packages/*"],
+        "dependencies": dependencies,
+    })
+}
+
+#[test]
+fn frozen_installs_name_the_member_that_changed() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("react", "18.3.1"))
+        .publish(PackageFixture::new("ms", "2.1.3"));
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({ "ms": "^2.0.0" })),
+        &[
+            (
+                "apps/web",
+                manifest_with("web", json!({ "react": "^18.0.0" })),
+            ),
+            ("packages/a", manifest_with("a", json!({ "ms": "^2.0.0" }))),
+        ],
+    );
+    project.craft().arg("install").assert().success();
+    let changed = [
+        ("package.json", repo_json(json!({ "ms": "^2.1.0" }))),
+        (
+            "apps/web/package.json",
+            manifest_with("web", json!({ "react": "^19.2.0" })),
+        ),
+        ("packages/a/package.json", manifest_with("a", json!({}))),
+    ];
+    for (path, manifest) in changed {
+        project.write_file(path, &manifest.to_string());
+    }
+
+    project
+        .craft_in("packages/a")
+        .args(["install", "--frozen-lockfile"])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "craft.lock is out of date with package.json: ms (^2.1.0 in package.json, ^2.0.0 in craft.lock), apps/web: react (^19.2.0 in package.json, ^18.0.0 in craft.lock), packages/a: ms (not in package.json); run",
+        ));
+}
+
+#[test]
+fn frozen_installs_notice_added_and_removed_members() {
+    let registry = MockRegistry::start();
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[("packages/old", json!({ "name": "old" }))],
+    );
+    project.craft().arg("install").assert().success();
+    remove_dir(&project, "packages/old");
+    project.write_file(
+        "packages/new/package.json",
+        &manifest_with("new", json!({ "ms": "^2.0.0" })).to_string(),
+    );
+
+    project.craft().arg("ci").assert().failure().stderr(contains(
+        "package.json: packages/new is not in craft.lock, packages/old is not in the workspace; run",
+    ));
+}
+
+#[test]
+fn frozen_installs_notice_a_member_version_change() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("@acme/ui", "1.5.0"));
+    let ui = |version: &str| json!({ "name": "@acme/ui", "version": version }).to_string();
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[
+            (
+                "apps/docs",
+                manifest_with("docs", json!({ "@acme/ui": "workspace:^1.0.0" })),
+            ),
+            (
+                "apps/web",
+                manifest_with("web", json!({ "@acme/ui": "^1.0.0" })),
+            ),
+        ],
+    );
+    project.write_file("packages/ui/package.json", &ui("1.0.0"));
+    project.craft().arg("install").assert().success();
+    assert!(registry.requested_paths().is_empty());
+
+    project.write_file("packages/ui/package.json", &ui("2.0.0"));
+    project.craft().arg("ci").assert().failure().stderr(
+        contains("apps/docs: @acme/ui@workspace:^1.0.0 doesn't match packages/ui (2.0.0), ").and(
+            contains(
+                "apps/web: @acme/ui (^1.0.0 now means the registry's, packages/ui in craft.lock)",
+            ),
+        ),
+    );
+
+    remove_dir(&project, "apps/docs");
+    project
+        .craft()
+        .arg("install")
+        .assert()
+        .success()
+        .stdout(contains("Already up to date").not());
+    assert_eq!(
+        project
+            .require_from("apps/web", "@acme/ui")
+            .map(|ui| ui["version"].clone()),
+        Ok(json!("1.5.0"))
+    );
+    project.craft().arg("ci").assert().success();
+
+    project.write_file("packages/ui/package.json", &ui("1.0.0"));
+    project
+        .craft()
+        .arg("ci")
+        .assert()
+        .failure()
+        .stderr(contains(
+            "apps/web: @acme/ui (^1.0.0 now means packages/ui, the registry's in craft.lock)",
+        ));
+}
+
+#[test]
+fn upgrades_a_v1_lockfile_but_rejects_it_when_frozen() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.1.3"));
+    let project = Project::new(
+        &registry,
+        json!({ "name": "repo", "dependencies": { "ms": "^2.0.0" } }),
+    );
+    project.craft().arg("install").assert().success();
+    let version_1 = project.read_file("craft.lock");
+    assert!(version_1.contains("\"lockfileVersion\": 1"));
+    registry.publish(PackageFixture::new("ms", "2.2.0"));
+    project.write_file(
+        "package.json",
+        &repo_json(json!({ "ms": "^2.0.0" })).to_string(),
+    );
+    project.write_file("packages/a/package.json", r#"{ "name": "a" }"#);
+
+    project
+        .craft()
+        .arg("ci")
+        .assert()
+        .failure()
+        .stderr(contains("packages/a is not in craft.lock"));
+    assert_eq!(project.read_file("craft.lock"), version_1);
+
+    project.craft().arg("install").assert().success();
+    let upgraded: Value =
+        serde_json::from_str(&project.read_file("craft.lock")).expect("valid lockfile");
+    assert_eq!(upgraded["lockfileVersion"], 2);
+    assert_eq!(project.required_version("ms"), Ok("2.1.3".to_string()));
+    project.craft().arg("ci").assert().success();
+}
+
+#[test]
+fn reinstalls_a_members_deleted_node_modules() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.1.3"));
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[
+            ("packages/a", manifest_with("a", json!({ "ms": "^2.0.0" }))),
+            ("packages/empty", json!({ "name": "empty" })),
+        ],
+    );
+    let is_up_to_date = contains("Already up to date");
+    project.craft().arg("install").assert().success();
+    remove_dir(&project, "packages/a/node_modules");
+
+    project
+        .craft()
+        .arg("install")
+        .assert()
+        .success()
+        .stdout(is_up_to_date.clone().not());
+
+    assert!(project.require_from("packages/a", "ms").is_ok());
+    project
+        .craft()
+        .arg("install")
+        .assert()
+        .success()
+        .stdout(is_up_to_date);
+}
+
+#[test]
+fn a_member_with_only_a_package_for_another_platform_is_up_to_date() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("elsewhere", "1.0.0").manifest_field("os", json!(["plan9"])));
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[(
+            "packages/a",
+            json!({ "name": "a", "optionalDependencies": { "elsewhere": "^1.0.0" } }),
+        )],
+    );
+    project.craft().arg("install").assert().success();
+
+    project
+        .craft()
+        .arg("install")
+        .assert()
+        .success()
+        .stdout(contains("Already up to date"));
+}
+
+#[test]
+fn ci_replaces_every_members_node_modules() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.1.3"));
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[
+            ("packages/a", manifest_with("a", json!({ "ms": "^2.0.0" }))),
+            ("packages/empty", json!({ "name": "empty" })),
+        ],
+    );
+    project.craft().arg("install").assert().success();
+    for dir in [".", "packages/a", "packages/empty"] {
+        project.write_file(&format!("{dir}/node_modules/.cache/stray"), "");
+    }
+
+    project.craft_in("packages/a").arg("ci").assert().success();
+
+    for dir in [".", "packages/a", "packages/empty"] {
+        assert!(missing(&project, &format!("{dir}/node_modules/.cache")));
+    }
+    assert!(project.require_from("packages/a", "ms").is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn ci_removes_only_the_link_of_a_symlinked_member_node_modules() {
+    let registry = MockRegistry::start();
+    let project = ui_and_web(&registry, json!({}));
+    project.write_file("packages/bare/package.json", r#"{ "name": "bare" }"#);
+    project.craft().arg("install").assert().success();
+    remove_dir(&project, "apps/web/node_modules");
+    project.write_file("shared/notes.md", "mine");
+    symlink(&project, "../../shared", "apps/web/node_modules");
+    symlink(&project, "../ui", "packages/bare/node_modules");
+
+    project.craft().arg("ci").assert().success();
+
+    assert_eq!(project.read_file("shared/notes.md"), "mine");
+    assert!(missing(&project, "packages/bare/node_modules"));
+    assert!(project.path().join("packages/ui/index.js").is_file());
+    assert_loads_ui(&project, "apps/web");
+}
+
+#[test]
+fn ci_refuses_to_delete_a_source_in_a_members_node_modules() {
+    let registry = MockRegistry::start();
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[(
+            "packages/a",
+            manifest_with("a", json!({ "lib": "file:./node_modules/vendored" })),
+        )],
+    );
+    let source = "packages/a/node_modules/vendored/package.json";
+    project.write_file(source, r#"{ "name": "lib" }"#);
+
+    project
+        .craft()
+        .arg("ci")
+        .assert()
+        .failure()
+        .stderr(contains("refusing to delete"));
+
+    assert!(!missing(&project, source));
+}
+
+#[test]
+fn production_keeps_dev_dependencies_that_are_peers() {
+    let registry = MockRegistry::start();
+    for name in ["react", "vitest", "ms"] {
+        registry.publish(PackageFixture::new(name, "1.0.0"));
+    }
+    let ui = |peers: Value| {
+        json!({
+            "name": "ui",
+            "peerDependencies": peers,
+            "devDependencies": { "react": "^1.0.0", "vitest": "^1.0.0" },
+        })
+    };
+    let project = Project::workspace(
+        &registry,
+        json!({
+            "name": "repo",
+            "workspaces": ["packages/*"],
+            "peerDependencies": { "ms": "^1.0.0" },
+            "devDependencies": { "ms": "^1.0.0" },
+        }),
+        &[("packages/ui", ui(json!({ "react": "^1.0.0" })))],
+    );
+    project.craft().arg("install").assert().success();
+    let locked = project.read_file("craft.lock");
+    let install = || {
+        project
+            .craft()
+            .args(["install", "--production"])
+            .assert()
+            .success()
+    };
+
+    install();
+
+    let loads = |dir: &str, name: &str| project.require_from(dir, name).is_ok();
+    assert!(loads("packages/ui", "react"));
+    assert!(!loads("packages/ui", "vitest"));
+    assert!(!loads(".", "ms"));
+    install().stdout(contains("Already up to date"));
+
+    let both = ui(json!({ "react": "^1.0.0", "vitest": "^1.0.0" }));
+    project.write_file("packages/ui/package.json", &both.to_string());
+    install();
+    assert!(loads("packages/ui", "vitest"));
+    assert_eq!(project.read_file("craft.lock"), locked);
+}
+
+/// `packages/ui` needs `@corp/theme` from `company`, which its own `.npmrc` looks for elsewhere.
+fn workspace_with_a_member_npmrc(company: &MockRegistry, elsewhere: &MockRegistry) -> Project {
+    company.publish(PackageFixture::new("@corp/theme", "1.0.0"));
+    let project = Project::workspace(
+        elsewhere,
+        repo_json(json!({})),
+        &[
+            (
+                "packages/ui",
+                manifest_with("ui", json!({ "@corp/theme": "^1.0.0" })),
+            ),
+            ("packages/a", json!({ "name": "a" })),
+        ],
+    );
+    project.write_file(".npmrc", &format!("@corp:registry={}\n", company.url()));
+    project.write_file(
+        "packages/ui/.npmrc",
+        &format!(
+            "@corp:registry={}\n//localhost/:_authToken=s3cret\n",
+            elsewhere.url()
+        ),
+    );
+    project
+}
+
+#[test]
+fn ignores_a_members_npmrc_with_a_warning() {
+    let company = MockRegistry::start();
+    let elsewhere = MockRegistry::start();
+    let lockfiles = [".", "packages/ui"].map(|start| {
+        let project = workspace_with_a_member_npmrc(&company, &elsewhere);
+
+        project
+            .craft_in(start)
+            .arg("install")
+            .assert()
+            .success()
+            .stderr(contains("packages/ui/.npmrc"));
+
+        project.read_file("craft.lock")
+    });
+
+    assert_eq!(lockfiles[0], lockfiles[1]);
+    assert!(lockfiles[0].contains("@corp/theme@1.0.0"));
+    assert!(elsewhere.requested_paths().is_empty());
+}
+
+#[test]
+fn warns_once_about_a_members_npmrc_when_registries_matter() {
+    let company = MockRegistry::start();
+    let elsewhere = MockRegistry::start();
+    let project = workspace_with_a_member_npmrc(&company, &elsewhere);
+    let commands: [(&[&str], usize); 7] = [
+        (&["install"], 1),
+        (&["install"], 1),
+        (&["ci"], 1),
+        (&["update"], 1),
+        (&["add", "@corp/theme"], 1),
+        (&["outdated"], 1),
+        (&["list"], 0),
+    ];
+
+    for (args, warnings) in commands {
+        let output = project.craft().args(args).assert().success();
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr).into_owned();
+
+        let count = stderr.matches("packages/ui/.npmrc").count();
+        assert_eq!(count, warnings, "{args:?}: {stderr}");
+        assert!(!stderr.contains("s3cret"), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn refuses_a_stray_member_lockfile() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.1.3"));
+    let project = acme_workspace(&registry);
+    project.write_file("packages/ui/craft.lock", "stray");
+    project.write_file("node_modules/.cache/tool", "kept");
+    let manifests = ["package.json", "packages/ui/package.json"];
+    let before = manifests.map(|path| project.read_file(path));
+
+    for args in [
+        &["install"][..],
+        &["ci"],
+        &["update"],
+        &["add", "ms"],
+        &["outdated"],
+    ] {
+        for start in [".", "packages/ui"] {
+            project
+                .craft_in(start)
+                .args(args)
+                .assert()
+                .failure()
+                .stderr(
+                    contains("packages/ui/craft.lock is inside the workspace at ")
+                        .and(contains("; remove it")),
+                );
+        }
+    }
+
+    assert_eq!(project.read_file("packages/ui/craft.lock"), "stray");
+    assert_eq!(project.read_file("node_modules/.cache/tool"), "kept");
+    assert_eq!(manifests.map(|path| project.read_file(path)), before);
+    assert!(missing(&project, "craft.lock"));
+}
+
+#[test]
+fn lockfiles_of_folders_that_are_not_members_are_not_stray() {
+    let registry = MockRegistry::start();
+    let project = acme_workspace(&registry);
+    project.write_file(
+        "packages/inner/package.json",
+        &json!({ "name": "inner", "workspaces": ["libs/*"] }).to_string(),
+    );
+    for path in [
+        "packages/inner/craft.lock",
+        "packages/ui/fixtures/craft.lock",
+        "packages/not-a-package/craft.lock",
+    ] {
+        project.write_file(path, "someone else's");
+    }
+
+    project.craft().arg("install").assert().success();
+}
+
+#[test]
+fn dlx_ignores_the_workspace_it_is_started_in() {
+    let registry = MockRegistry::start();
+    registry.publish(
+        PackageFixture::new("hello", "1.0.0")
+            .bin("hello", "cli.js")
+            .file("cli.js", "#!/usr/bin/env node\nconsole.log('hello');\n"),
+    );
+    let project = acme_workspace(&registry);
+    project.write_file("packages/ui/craft.lock", "stray");
+    project.write_file("packages/ui/.npmrc", "fetch-retries=0\n");
+
+    project
+        .craft_in("packages/ui")
+        .args(["dlx", "hello"])
+        .assert()
+        .success()
+        .stdout(contains("hello\n"))
+        .stderr(contains("packages/ui").not());
+}
+
 /// Writes a script that prints `text`, marked executable as build tools do for bins.
 fn write_executable(project: &Project, path: &str, text: &str) {
     project.write_file(

@@ -39,16 +39,25 @@ impl Actor<InstallOptions> for InstallActor {
     async fn run(&self) -> Result<()> {
         let started = Instant::now();
         let active = ActiveWorkspace::load(&self.context)?;
-        if self.options.clean {
-            fsutil::remove_entry(&self.context.root_node_modules()).await?;
-        }
+        active.warn_about_ignored_npmrc(&self.context);
         let workspace = &active.workspace;
+        if self.options.clean {
+            for package in workspace.packages.values() {
+                fsutil::remove_entry(&workspace.dir_of(package).join("node_modules")).await?;
+            }
+        }
         let root_manifest = active.root_manifest()?;
         let lockfile = Lockfile::load(&self.context.root).await?;
         let policy = script_policy(root_manifest, self.options.ignore_scripts);
+        let kept_dev = if self.options.production {
+            active.kept_dev_dependencies()
+        } else {
+            Vec::new()
+        };
         let mode = InstallMode {
             policy: &policy,
             production: self.options.production,
+            kept_dev,
         };
         let is_frozen = self.options.frozen_lockfile || self.context.ci;
         if is_frozen {
@@ -87,7 +96,7 @@ impl Actor<InstallOptions> for InstallActor {
 /// declares it.
 fn ensure_lockfile_matches(lockfile: Option<&Lockfile>, workspace: &Workspace) -> Result<()> {
     let lockfile = lockfile.ok_or(LockfileError::Missing)?;
-    let differences = lock_differences(lockfile, workspace);
+    let differences = lock_differences(lockfile, workspace)?;
     if differences.is_empty() {
         return Ok(());
     }
