@@ -1,6 +1,8 @@
 use contract::{Context, Pipeline, Result};
 use package::PackageJson;
-use pipeline::{LifecyclePipe, ScriptPolicy, run_member_scripts, run_project_scripts};
+use pipeline::{
+    LifecyclePipe, ScriptPolicy, forget_installed_state, run_member_scripts, run_project_scripts,
+};
 use resolver::ResolutionGraph;
 
 use crate::active_workspace::ActiveWorkspace;
@@ -16,8 +18,27 @@ pub(crate) fn script_policy(package_json: &PackageJson, ignore_scripts: bool) ->
 }
 
 /// Runs trusted dependencies' install scripts, reports the ones skipped, then (for a full
-/// install) the lifecycle scripts of the workspace's packages, the root's last.
+/// install) the lifecycle scripts of the workspace's packages, the root's last. After a failure
+/// nothing counts as installed, even if a script ran an install of its own.
 pub(crate) async fn run_install_scripts(
+    context: &Context,
+    graph: ResolutionGraph,
+    active: &ActiveWorkspace,
+    policy: &ScriptPolicy,
+    include_project: bool,
+) -> Result<()> {
+    let Err(error) = run_scripts(context, graph, active, policy, include_project).await else {
+        return Ok(());
+    };
+    match forget_installed_state(&context.root_node_modules()).await {
+        Ok(()) => Err(error),
+        Err(forget_error) => Err(error.context(format!(
+            "the next install may wrongly find nothing to do: {forget_error}"
+        ))),
+    }
+}
+
+async fn run_scripts(
     context: &Context,
     graph: ResolutionGraph,
     active: &ActiveWorkspace,

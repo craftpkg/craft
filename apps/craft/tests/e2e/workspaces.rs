@@ -2365,6 +2365,25 @@ fn w_reads_a_relative_location_from_where_it_was_typed() {
     );
     assert!(project.require("x/package.json").is_ok());
     project.craft().arg("ci").assert().success();
+
+    let single = Project::new(&registry, json!({ "name": "app" }));
+    for project in [&project, &single] {
+        write_lib(project, "libs/both", "in-root");
+        write_lib(project, "scripts/libs/both", "in-scripts");
+        project
+            .craft_in("scripts")
+            .args(["add", "-w", "./libs/both"])
+            .assert()
+            .success();
+    }
+    assert_eq!(
+        project.package_json()["dependencies"]["in-scripts"],
+        "file:scripts/libs/both"
+    );
+    assert_eq!(
+        single.package_json()["dependencies"],
+        json!({ "in-root": "file:libs/both" })
+    );
 }
 
 #[test]
@@ -3468,13 +3487,194 @@ fn members_in_a_cycle_run_their_scripts() {
 }
 
 #[test]
+fn a_cycle_through_the_root_keeps_the_order_of_its_members() {
+    let registry = MockRegistry::start();
+    let member = |name: &str, dependency: &str| {
+        json!({
+            "name": name,
+            "dependencies": { dependency: "workspace:*" },
+            "scripts": { "prepare": log_script(name) },
+        })
+    };
+    let mut root = repo_json(json!({ "a": "workspace:*" }));
+    root["scripts"] = json!({ "prepare": log_script("repo") });
+    let project = Project::workspace(
+        &registry,
+        root,
+        &[
+            ("packages/a", member("a", "z")),
+            ("packages/z", member("z", "repo")),
+        ],
+    );
+
+    project
+        .craft()
+        .arg("install")
+        .assert()
+        .success()
+        .stderr(contains("depend on each other in a cycle"));
+
+    assert_eq!(project.read_file("ran.txt"), "z\na\nrepo\n");
+}
+
+#[test]
+fn a_failed_script_that_installed_leaves_an_install_to_do() {
+    let registry = MockRegistry::start();
+    let single = Project::new(
+        &registry,
+        json!({ "name": "app", "scripts": { "prepare": "node nested.js" } }),
+    );
+    let workspace = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[(
+            "packages/ui",
+            json!({ "name": "ui", "scripts": { "prepare": "node nested.js" } }),
+        )],
+    );
+    let nested = format!(
+        "if (process.env.NESTED) process.exit(0);
+const {{ status }} = require('child_process').spawnSync({}, ['install'], {{
+    env: {{ ...process.env, NESTED: '1' }},
+}});
+require('fs').writeFileSync('nested-status', String(status));
+process.exit(3);
+",
+        json!(env!("CARGO_BIN_EXE_craft"))
+    );
+
+    for (project, dir) in [(&single, ""), (&workspace, "packages/ui/")] {
+        project.write_file(&format!("{dir}nested.js"), &nested);
+
+        for _ in 0..2 {
+            project.craft().arg("install").assert().failure();
+            assert_eq!(project.read_file(&format!("{dir}nested-status")), "0");
+            assert!(missing(project, "node_modules/.craft/state"));
+        }
+    }
+}
+
+#[test]
+fn scripts_never_see_the_name_of_another_package() {
+    let registry = MockRegistry::start();
+    let show = r#"node -e "const e = process.env; require('fs').writeFileSync('env.txt', [e.npm_package_name, e.npm_package_version].join())""#;
+    let project = Project::workspace(
+        &registry,
+        json!({ "workspaces": ["packages/*"], "scripts": { "prepare": show } }),
+        &[("packages/ui", json!({ "scripts": { "prepare": show } }))],
+    );
+
+    project
+        .craft()
+        .arg("install")
+        .env("npm_package_name", "outer")
+        .env("npm_package_version", "9.9.9")
+        .assert()
+        .success();
+
+    assert_eq!(project.read_file("env.txt"), ",");
+    assert_eq!(project.read_file("packages/ui/env.txt"), ",");
+}
+
+#[cfg(unix)]
+#[test]
+fn building_a_bin_never_changes_files_outside_its_package() {
+    let registry = MockRegistry::start();
+    let outside = tempfile::tempdir().expect("tempdir");
+    let file = |name: &str| outside.path().join(name);
+    std::fs::create_dir_all(file("dir")).expect("create directory");
+    for name in ["linked.js", "dir/f"] {
+        std::fs::write(file(name), "").expect("write file");
+        set_mode(&file(name), 0o644);
+    }
+    let project = workspace_with_scripts(&registry, |name| match name {
+        "ui" => json!({ "prepare": "node build.js" }),
+        _ => json!({}),
+    });
+    let mut ui = json_file(&project, "packages/ui/package.json");
+    ui["bin"] = json!({ "linked": "cli.js", "in-dir": "dist/f", "inside": "inside.js" });
+    project.write_file("packages/ui/package.json", &ui.to_string());
+    project.write_file(
+        "packages/ui/build.js",
+        &format!(
+            "const fs = require('fs');
+fs.symlinkSync({}, 'cli.js');
+fs.symlinkSync({}, 'dist');
+fs.writeFileSync('real.js', '');
+fs.symlinkSync('real.js', 'inside.js');
+",
+            json!(file("linked.js")),
+            json!(file("dir")),
+        ),
+    );
+
+    project.craft().arg("install").assert().success();
+
+    assert_eq!(mode_of(&file("linked.js")), 0o644);
+    assert_eq!(mode_of(&file("dir/f")), 0o644);
+    let inside = project.path().join("packages/ui/real.js");
+    assert_eq!(mode_of(&inside) & 0o111, 0o111);
+    assert!(!missing(&project, "apps/web/node_modules/.bin/linked"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bin_built_by_a_symlinked_member_runs_in_its_dependents() {
+    let registry = MockRegistry::start();
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[
+            (
+                "vendor/ui",
+                json!({
+                    "name": "ui",
+                    "bin": "cli.js",
+                    "scripts": { "prepare": "cp source.js cli.js" },
+                }),
+            ),
+            (
+                "apps/web",
+                json!({
+                    "name": "web",
+                    "dependencies": { "ui": "workspace:*" },
+                    "scripts": { "prepare": "ui > built-with.txt" },
+                }),
+            ),
+        ],
+    );
+    symlink(&project, "../vendor/ui", "packages/ui");
+    project.write_file(
+        "vendor/ui/source.js",
+        "#!/usr/bin/env node\nconsole.log('ui ran');\n",
+    );
+
+    project.craft().arg("install").assert().success();
+
+    assert_eq!(project.read_file("apps/web/built-with.txt"), "ui ran\n");
+}
+
+#[test]
 fn a_bin_built_by_a_member_runs_in_its_dependents() {
     let registry = MockRegistry::start();
     let project = workspace_with_scripts(&registry, |name| match name {
         "ui" => json!({ "prepare": "node build.js" }),
         "web" => json!({ "prepare": "ui > built-with.txt" }),
+        "repo" => json!({ "prepare": "tool" }),
         _ => json!({}),
     });
+    let mut root = project.package_json();
+    root["dependencies"] = json!({ "tool": "workspace:*" });
+    project.write_file("package.json", &root.to_string());
+    project.write_file(
+        "packages/tool/package.json",
+        &json!({
+            "name": "tool",
+            "bin": "dist/cli.js",
+            "scripts": { "prepare": "node ../ui/build.js" },
+        })
+        .to_string(),
+    );
     let mut ui = json_file(&project, "packages/ui/package.json");
     ui["bin"] = json!("dist/cli.js");
     project.write_file("packages/ui/package.json", &ui.to_string());
@@ -3503,6 +3703,19 @@ fn write_executable(project: &Project, path: &str, text: &str) {
         let permissions = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(project.path().join(path), permissions).expect("make executable");
     }
+}
+
+#[cfg(unix)]
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("set permissions");
+}
+
+#[cfg(unix)]
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = std::fs::metadata(path).expect("file metadata");
+    metadata.permissions().mode() & 0o777
 }
 
 fn write_lib(project: &Project, dir: &str, name: &str) {

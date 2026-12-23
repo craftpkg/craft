@@ -12,4 +12,4 @@ pub use npm::{PackageBin, PackageJson, PeerSpec};
 pub use package_name::{is_invalid_name, validate_name};
 pub use platform::PlatformConstraints;
 pub use project_manifest::{DependencySection, ProjectManifest};
-pub use workspace::{ProjectGraph, Workspace, WorkspacePackage, locate};
+pub use workspace::{ProjectGraph, ROOT_DIR, Workspace, WorkspacePackage, locate};

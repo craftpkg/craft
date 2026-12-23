@@ -59,6 +59,20 @@ impl ProjectGraph {
         }
     }
 
+    /// The same graph as if the package `dir` didn't exist.
+    pub fn without(&self, dir: &str) -> Self {
+        let mut graph = self.clone();
+        graph.dependencies.remove(dir);
+        graph.dependents.remove(dir);
+        for edges in graph.dependencies.values_mut() {
+            edges.retain(|edge| edge.dir != dir);
+        }
+        for users in graph.dependents.values_mut() {
+            users.retain(|user| user != dir);
+        }
+        graph
+    }
+
     pub fn dirs(&self) -> impl Iterator<Item = &str> {
         self.dependencies.keys().map(String::as_str)
     }

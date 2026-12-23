@@ -524,6 +524,48 @@ fn git(repository: &std::path::Path, args: &[&str]) {
     assert!(status.success(), "git {args:?} failed");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_bin_linked_to_a_file_outside_its_package_leaves_that_file_alone() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let registry = MockRegistry::start();
+    let project = Project::new(&registry, json!({ "name": "app" }));
+    let git_url = git_repository(&project);
+    let outside = tempfile::tempdir().expect("tempdir");
+    let target = outside.path().join("target.js");
+    std::fs::write(&target, "").expect("write file");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
+        .expect("set permissions");
+    write_local_lib(&project, "1.0.0");
+    let repository = std::path::PathBuf::from(git_url.trim_start_matches("file://"));
+    for (dir, name) in [
+        (project.path().join("libs/local-lib"), "local-lib"),
+        (repository.clone(), "git-lib"),
+    ] {
+        let manifest = json!({ "name": name, "version": "3.0.0", "bin": "cli.js" });
+        std::fs::write(dir.join("package.json"), manifest.to_string()).expect("package.json");
+        symlink(&target, dir.join("cli.js")).expect("create symlink");
+    }
+    commit_all(&repository, "a bin outside");
+
+    project
+        .craft()
+        .args(["add", "./libs/local-lib", &format!("git+{git_url}")])
+        .assert()
+        .success();
+
+    for name in ["local-lib", "git-lib"] {
+        let link = project.path().join("node_modules/.bin").join(name);
+        assert!(link.is_symlink(), "{name}");
+        assert_eq!(link.canonicalize().ok(), target.canonicalize().ok());
+    }
+    let mode = std::fs::metadata(&target)
+        .expect("metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o644);
+}
+
 fn write_local_lib(project: &Project, version: &str) {
     project.write_file(
         "libs/local-lib/package.json",

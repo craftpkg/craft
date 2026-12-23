@@ -92,6 +92,13 @@ impl Workspace {
         self.packages.get(self.by_name.get(name)?)
     }
 
+    /// Every package but the root.
+    pub fn members(&self) -> impl Iterator<Item = &WorkspacePackage> {
+        self.packages
+            .values()
+            .filter(|package| package.dir != ROOT_DIR)
+    }
+
     /// The package whose directory holds `path`: the deepest one, so a nested package wins over
     /// the one around it.
     pub fn containing(&self, path: &Path) -> Option<&WorkspacePackage> {

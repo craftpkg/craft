@@ -177,9 +177,8 @@ impl LinkerPipe {
                     continue;
                 }
 
-                let source = package_dir.join(&bin_path);
-                fsutil::link_bin(&source, &bin_dir.join(&bin_name)).await?;
-                debug::info!("Linked bin {} -> {:?}", bin_name, source);
+                fsutil::link_bin(&package_dir, &bin_path, &bin_dir.join(&bin_name)).await?;
+                debug::info!("Linked bin {bin_name} -> {bin_path:?} in {package_dir:?}");
                 owners.insert(bin_name, &edge.name);
             }
         }

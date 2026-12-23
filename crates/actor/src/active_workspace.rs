@@ -53,7 +53,7 @@ impl ActiveWorkspace {
 
     /// For commands that ask a registry: names each member's `.npmrc`, which isn't read.
     pub fn warn_about_ignored_npmrc(&self, context: &Context) {
-        for package in members(&self.workspace) {
+        for package in self.workspace.members() {
             if self.workspace.dir_of(package).join(".npmrc").is_file() {
                 context.reporter.warn(format!(
                     "ignoring {}/.npmrc: a workspace uses the .npmrc at its root",
@@ -66,7 +66,7 @@ impl ActiveWorkspace {
     /// For commands that run install scripts: names each member that lists `trustedDependencies`,
     /// which only count in the root's package.json.
     pub fn warn_about_ignored_trust(&self, context: &Context) {
-        for package in members(&self.workspace) {
+        for package in self.workspace.members() {
             if !package.manifest.trusted_dependencies().is_empty() {
                 context.reporter.warn(format!(
                     "ignoring trustedDependencies in {}/package.json: a workspace uses those in the package.json at its root",
@@ -95,7 +95,7 @@ impl ActiveWorkspace {
 
     /// Whether there is any package but the root.
     pub fn has_members(&self) -> bool {
-        members(&self.workspace).next().is_some()
+        self.workspace.members().next().is_some()
     }
 
     /// The `node_modules` of every package, whether or not it exists.
@@ -138,7 +138,8 @@ impl ActiveWorkspace {
 
     /// The dev dependencies a production install keeps, as `<member>: <name>`.
     pub fn kept_dev_dependencies(&self) -> Vec<String> {
-        members(&self.workspace)
+        self.workspace
+            .members()
             .flat_map(|package| {
                 let kept = installed_dependencies(package, true).into_iter();
                 kept.filter(|dependency| dependency.is_dev)
@@ -205,8 +206,9 @@ pub(crate) fn installed_dependencies(
 }
 
 fn refuse_stray_lockfiles(workspace: &Workspace) -> Result<()> {
-    let stray =
-        members(workspace).find(|package| workspace.dir_of(package).join(LOCKFILE_NAME).is_file());
+    let stray = workspace
+        .members()
+        .find(|package| workspace.dir_of(package).join(LOCKFILE_NAME).is_file());
     match stray {
         Some(package) => Err(LockfileError::Stray {
             path: format!("{}/{LOCKFILE_NAME}", package.dir),
@@ -215,14 +217,6 @@ fn refuse_stray_lockfiles(workspace: &Workspace) -> Result<()> {
         .into()),
         None => Ok(()),
     }
-}
-
-/// Every package but the root.
-fn members(workspace: &Workspace) -> impl Iterator<Item = &WorkspacePackage> {
-    workspace
-        .packages
-        .values()
-        .filter(|package| package.dir != ROOT_IMPORTER)
 }
 
 fn manifest_specifiers(package_json: &PackageJson) -> HashMap<String, String> {

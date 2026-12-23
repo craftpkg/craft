@@ -134,13 +134,57 @@ impl AddPackageActor {
             InstallPackage::from_literal(literal, installs_for_development).without_lock();
         package.validate_name("the command line")?;
         let typed = package.to_string();
-        let package = from_target_dir(active, &self.context.invocation_dir, package)?;
+        let package = self.relative_to_target(active, package)?;
         refuse_own_folder(active, &package, typed)?;
         let package = in_workspace(active, package)?;
         Ok(if self.payload.is_optional {
             package.optional()
         } else {
             package
+        })
+    }
+
+    /// The package with a relative location made relative to the target's folder. In a workspace, `-w`
+    /// always reads it from the directory craft was started in. Otherwise a path from the target's
+    /// folder wins when both exist.
+    fn relative_to_target(
+        &self,
+        active: &ActiveWorkspace,
+        package: InstallPackage,
+    ) -> Result<InstallPackage> {
+        let Some((prefix, path)) = relative_location(&package) else {
+            return Ok(package);
+        };
+        let target = active.target_package()?;
+        let target_dir = active.workspace.dir_of(target);
+        let in_target = resolve_path(&target_dir, &path);
+        let typed = resolve_path(&self.context.invocation_dir, &path);
+        let is_sent_to_root = self.payload.workspace_root && active.has_members();
+        let is_only_where_typed = !in_target.exists() && typed.exists();
+        let means_where_typed = is_sent_to_root || is_only_where_typed;
+        let is_already_relative = in_target == typed || !means_where_typed;
+        if is_already_relative {
+            return Ok(package);
+        }
+
+        let relative = fsutil::relative_target(&target_dir.join("package.json"), &typed)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let needs_dot = prefix == WORKSPACE_PREFIX && !relative.starts_with('.');
+        let location = match relative.as_str() {
+            "" => format!("{prefix}."),
+            _ if needs_dot => format!("{prefix}./{relative}"),
+            _ => format!("{prefix}{relative}"),
+        };
+        Ok(match package.version {
+            Some(_) => InstallPackage {
+                version: Some(location),
+                ..package
+            },
+            None => InstallPackage {
+                name: location,
+                ..package
+            },
         })
     }
 
@@ -172,52 +216,6 @@ impl AddPackageActor {
             DependencySection::Dependencies
         }
     }
-}
-
-/// The package with a relative location, typed in `invocation_dir`, made relative to the target's
-/// folder. A command run inside the target may also mean a path from that folder, which wins when
-/// both exist.
-fn from_target_dir(
-    active: &ActiveWorkspace,
-    invocation_dir: &Path,
-    package: InstallPackage,
-) -> Result<InstallPackage> {
-    let Some((prefix, path)) = relative_location(&package) else {
-        return Ok(package);
-    };
-    let target = active.target_package()?;
-    let target_dir = active.workspace.dir_of(target);
-    let in_target = resolve_path(&target_dir, &path);
-    let typed = resolve_path(invocation_dir, &path);
-    let is_run_elsewhere = active
-        .workspace
-        .containing(invocation_dir)
-        .is_some_and(|package| package.dir != target.dir);
-    let is_only_where_typed = !in_target.exists() && typed.exists();
-    let means_where_typed = is_run_elsewhere || is_only_where_typed;
-    if !means_where_typed {
-        return Ok(package);
-    }
-
-    let relative = fsutil::relative_target(&target_dir.join("package.json"), &typed)
-        .to_string_lossy()
-        .replace('\\', "/");
-    let needs_dot = prefix == WORKSPACE_PREFIX && !relative.starts_with('.');
-    let location = match relative.as_str() {
-        "" => format!("{prefix}."),
-        _ if needs_dot => format!("{prefix}./{relative}"),
-        _ => format!("{prefix}{relative}"),
-    };
-    Ok(match package.version {
-        Some(_) => InstallPackage {
-            version: Some(location),
-            ..package
-        },
-        None => InstallPackage {
-            name: location,
-            ..package
-        },
-    })
 }
 
 /// The prefix and path of a location that depends on the directory it is read from.

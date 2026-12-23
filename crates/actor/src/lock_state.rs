@@ -467,22 +467,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_a_failed_restore_keeps_the_error_that_made_it_necessary() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
         let temp = tempfile::tempdir().unwrap();
-        let (project, real_manifest) = (temp.path().join("app"), temp.path().join("package.json"));
-        std::fs::create_dir(&project).unwrap();
-        std::fs::write(&real_manifest, "{}").unwrap();
-        symlink(&real_manifest, project.join("package.json")).unwrap();
-        let mut manifest = ProjectManifest::open(&real_manifest).await.unwrap();
-        manifest.set_dependency(DependencySection::Dependencies, "react", "^19");
-        let context = Context::new(project.clone(), temp.path().join(".craft"), false);
-        let set_mode = |mode| {
-            std::fs::set_permissions(&project, std::fs::Permissions::from_mode(mode)).unwrap();
-        };
+        let (project, real_project) = (temp.path().join("app"), temp.path().join("real"));
+        std::fs::create_dir(&real_project).unwrap();
+        std::fs::write(real_project.join("package.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&real_project, &project).unwrap();
+        // Saving this manifest replaces the project's folder with a file, so nothing can be written
+        // in it afterwards, whoever runs the test.
+        let manifest = ProjectManifest::parse(&project, "{}").unwrap();
+        let context = Context::new(project, temp.path().join(".craft"), false);
 
-        set_mode(0o555);
         let error = save_both(&context, &manifest, &lockfile(&[])).await;
-        set_mode(0o755);
 
         let message = format!("{:#}", error.unwrap_err());
         assert!(message.contains("package.json has changed"), "{message}");

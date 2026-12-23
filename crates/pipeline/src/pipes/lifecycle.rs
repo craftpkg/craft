@@ -4,8 +4,7 @@ use std::path::Path;
 use anyhow::Context as _;
 use contract::{Context, Pipeline, Result, ScriptError};
 use futures::stream::{self, StreamExt};
-use lockfile::ROOT_IMPORTER;
-use package::{PackageJson, ProjectGraph, Workspace, WorkspacePackage};
+use package::{PackageJson, ProjectGraph, ROOT_DIR, Workspace, WorkspacePackage};
 use process::{Process, ScriptPackage};
 use resolver::{ArtifactSource, DependencyKind, NodeId, ResolutionGraph, ResolvedNode};
 
@@ -289,10 +288,12 @@ async fn run_captured(
 }
 
 /// Runs the install lifecycle of every workspace package but the root, dependencies before their
-/// dependents. When one fails, the others of its level still finish.
+/// dependents. When one fails, the others of its level still finish. The root's scripts run last
+/// whatever depends on it, so a cycle through it doesn't put its members on one level.
 pub async fn run_member_scripts(context: &Context, workspace: &Workspace) -> Result<()> {
-    let has_scripts =
-        members(workspace).any(|member| !project_scripts(&member.manifest).is_empty());
+    let has_scripts = workspace
+        .members()
+        .any(|member| !project_scripts(&member.manifest).is_empty());
     if !has_scripts {
         return Ok(());
     }
@@ -301,8 +302,9 @@ pub async fn run_member_scripts(context: &Context, workspace: &Workspace) -> Res
         .reporter
         .status("Running scripts of workspace packages");
     let graph = ProjectGraph::new(workspace);
-    for level in graph.levels() {
-        let level: Vec<&WorkspacePackage> = members(workspace)
+    for level in graph.without(ROOT_DIR).levels() {
+        let level: Vec<&WorkspacePackage> = workspace
+            .members()
             .filter(|member| level.contains(&member.dir))
             .collect();
         let runs: Vec<_> = level
@@ -348,15 +350,8 @@ async fn run_scripts_of(
 async fn make_bins_executable(workspace: &Workspace, member: &WorkspacePackage) {
     let dir = workspace.dir_of(member);
     for bin in package_bins(member.display_name(), &member.manifest, &dir).into_values() {
-        fsutil::make_executable(&dir.join(bin)).await;
+        fsutil::make_executable(&dir, &bin).await;
     }
-}
-
-fn members(workspace: &Workspace) -> impl Iterator<Item = &WorkspacePackage> {
-    workspace
-        .packages
-        .values()
-        .filter(|package| package.dir != ROOT_IMPORTER)
 }
 
 /// The scripts installing runs for a package of the user's own, in order.
@@ -396,6 +391,7 @@ pub async fn run_project_scripts(context: &Context, manifest: &PackageJson) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lockfile::ROOT_IMPORTER;
     use resolver::{Edge, EdgeTarget, GraphImporter, ResolvedArtifact};
 
     fn node(dependencies: &[(&str, DependencyKind)]) -> ResolvedNode {
