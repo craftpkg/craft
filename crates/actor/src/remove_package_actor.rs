@@ -91,7 +91,7 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
         report_changes(&self.context, Some(&before), &after);
         for (package, peer) in lost_peers {
             self.context.reporter.warn(format!(
-                "{package} needs peer {peer}, which you removed; run \"craft install\" to update craft.lock"
+                "{package} needs peer {peer}, which you removed; run `craft install` to update craft.lock"
             ));
         }
         Ok(())

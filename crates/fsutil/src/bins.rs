@@ -6,28 +6,20 @@ use std::path::{Path, PathBuf};
 
 use crate::context::PathContext;
 
-/// Makes `link` run `bin`, a path in `package_dir`, replacing whatever was there.
-pub async fn link_bin(package_dir: &Path, bin: &Path, link: &Path) -> io::Result<()> {
-    platform::link_bin(&package_dir.join(bin), link)
-        .await
-        .at("link bin", link)?;
-    make_executable(package_dir, bin).await;
-    Ok(())
+/// Makes `link` run `source`, replacing whatever was there. The file has to be executable for that:
+/// see [`make_executable`].
+pub async fn link_bin(source: &Path, link: &Path) -> io::Result<()> {
+    platform::link_bin(source, link).await.at("link bin", link)
 }
 
-/// Lets the file `bin` in `package_dir` be run directly. [`link_bin`] does this too, but only for a
-/// file that already exists. A symlink out of the package is left alone: what it leads to isn't the
-/// package's to change.
-pub async fn make_executable(package_dir: &Path, bin: &Path) {
-    let real_dir = tokio::fs::canonicalize(package_dir).await;
-    let real_file = tokio::fs::canonicalize(package_dir.join(bin)).await;
-    let (Ok(real_dir), Ok(real_file)) = (real_dir, real_file) else {
-        return;
-    };
-    let is_own_file = real_file.starts_with(&real_dir) && real_file.is_file();
-    if is_own_file {
-        platform::make_executable(&real_file).await;
-    }
+/// Lets `file` be run directly, as far as its permissions can be changed. Follows symlinks.
+pub async fn make_executable(file: &Path) {
+    platform::make_executable(file).await;
+}
+
+/// Whether anyone may run `file` directly; always true on Windows.
+pub async fn is_executable(file: &Path) -> bool {
+    platform::is_executable(file).await
 }
 
 /// The file the bin at `link` runs, as an absolute path; `None` when `link` isn't a bin.
@@ -83,6 +75,12 @@ mod platform {
         }
     }
 
+    pub(super) async fn is_executable(file: &Path) -> bool {
+        fs::metadata(file)
+            .await
+            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+    }
+
     pub(super) async fn bin_target(link: &Path) -> Option<PathBuf> {
         read_link_resolved(link).await.ok()
     }
@@ -133,6 +131,10 @@ mod platform {
 
     pub(super) async fn make_executable(_source: &Path) {}
 
+    pub(super) async fn is_executable(_file: &Path) -> bool {
+        true
+    }
+
     pub(super) async fn bin_target(link: &Path) -> Option<PathBuf> {
         let shim = tokio::fs::read_to_string(link.with_extension("cmd"))
             .await
@@ -180,15 +182,9 @@ mod tests {
         std::fs::write(&source, "#!/usr/bin/env node\nconsole.log('moo')\n").unwrap();
         let bin_dir = dir.path().join("node_modules/.bin");
 
-        link_bin(&package, "cli.js".as_ref(), &bin_dir.join("cowsay"))
-            .await
-            .unwrap();
-        link_bin(&package, "cli.js".as_ref(), &bin_dir.join("cowthink"))
-            .await
-            .unwrap();
-        link_bin(&package, "cli.js".as_ref(), &bin_dir.join("cowsay"))
-            .await
-            .unwrap();
+        link_bin(&source, &bin_dir.join("cowsay")).await.unwrap();
+        link_bin(&source, &bin_dir.join("cowthink")).await.unwrap();
+        link_bin(&source, &bin_dir.join("cowsay")).await.unwrap();
 
         assert_eq!(bin_names(&bin_dir).await.unwrap(), ["cowsay", "cowthink"]);
         assert_eq!(
@@ -210,7 +206,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_bin_targets_become_executable() {
+    async fn test_make_executable_adds_only_the_executable_bits() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -218,9 +214,9 @@ mod tests {
         std::fs::write(&source, "").unwrap();
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o640)).unwrap();
 
-        link_bin(dir.path(), "cli.js".as_ref(), &dir.path().join(".bin/cli"))
-            .await
-            .unwrap();
+        assert!(!is_executable(&source).await);
+        make_executable(&source).await;
+        assert!(is_executable(&source).await);
 
         let mode = std::fs::metadata(&source).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o751);

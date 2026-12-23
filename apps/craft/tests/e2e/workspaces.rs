@@ -2918,7 +2918,8 @@ fn install_after_removing_a_peer_matches_ci() {
     }
 }
 
-const LOST_PEER: &str = "warning: uik needs peer react, which you removed; run \"craft install\" to update craft.lock\n";
+const LOST_PEER: &str =
+    "warning: uik needs peer react, which you removed; run `craft install` to update craft.lock\n";
 
 #[test]
 fn removing_the_provider_of_a_required_peer_warns() {
@@ -3692,13 +3693,75 @@ fs.symlinkSync('real.js', 'inside.js');
         ),
     );
 
-    project.craft().arg("install").assert().success();
+    let output = project.craft().arg("install").assert().success();
 
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr).into_owned();
+    for (bin, target) in [("linked", "linked.js"), ("in-dir", "dir/f")] {
+        let warning = format!("warning: bin {bin} of ui points outside the package (");
+        let lines: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.starts_with(&warning))
+            .collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        assert!(lines[0].ends_with(&format!(
+            "{target}) and isn't executable; craft leaves it as it is"
+        )));
+    }
+    assert_eq!(stderr.lines().count(), 2, "{stderr}");
     assert_eq!(mode_of(&file("linked.js")), 0o644);
     assert_eq!(mode_of(&file("dir/f")), 0o644);
     let inside = project.path().join("packages/ui/real.js");
     assert_eq!(mode_of(&inside) & 0o111, 0o111);
     assert!(!missing(&project, "apps/web/node_modules/.bin/linked"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bin_built_at_the_workspace_root_runs_in_the_members_dependents() {
+    let registry = MockRegistry::start();
+    let project = workspace_with_scripts(&registry, |name| match name {
+        "ui" => json!({ "prepare": "cp source.js dist/cli.js" }),
+        "web" => json!({ "prepare": "ui > built-with.txt" }),
+        _ => json!({}),
+    });
+    let mut ui = json_file(&project, "packages/ui/package.json");
+    ui["bin"] = json!("dist/cli.js");
+    project.write_file("packages/ui/package.json", &ui.to_string());
+    project.write_file(
+        "packages/ui/source.js",
+        "#!/usr/bin/env node\nconsole.log('ui ran');\n",
+    );
+    create_dir(&project, "dist/ui");
+    symlink(&project, "../../dist/ui", "packages/ui/dist");
+
+    project.craft().arg("install").assert().success().stderr("");
+
+    assert_eq!(project.read_file("apps/web/built-with.txt"), "ui ran\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_members_bin_in_an_installed_package_is_left_alone() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.1.3").file("tool.js", ""));
+    let project = workspace_with_scripts(&registry, |_| json!({}));
+    let mut ui = json_file(&project, "packages/ui/package.json");
+    ui["bin"] = json!("cli.js");
+    ui["dependencies"]["ms"] = json!("^2.0.0");
+    project.write_file("packages/ui/package.json", &ui.to_string());
+    symlink(&project, "node_modules/ms/tool.js", "packages/ui/cli.js");
+
+    for (args, warnings) in [(&["install"][..], 1), (&["ci"], 1), (&["install"], 0)] {
+        let output = project.craft().args(args).assert().success();
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr).into_owned();
+
+        let count = stderr
+            .matches("warning: bin ui of ui points outside the package (../../node_modules/")
+            .count();
+        assert_eq!(count, warnings, "{args:?}: {stderr}");
+        let tool = project.path().join("packages/ui/cli.js");
+        assert_eq!(mode_of(&tool) & 0o111, 0, "{args:?}");
+    }
 }
 
 #[cfg(unix)]

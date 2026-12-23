@@ -1,3 +1,4 @@
+mod bin_modes;
 mod bins;
 mod importer_peers;
 pub mod install_pipe;

@@ -1,3 +1,4 @@
+use predicates::str::contains;
 use serde_json::json;
 use testkit::{MockRegistry, PackageFixture};
 
@@ -552,7 +553,13 @@ fn a_bin_linked_to_a_file_outside_its_package_leaves_that_file_alone() {
         .craft()
         .args(["add", "./libs/local-lib", &format!("git+{git_url}")])
         .assert()
-        .success();
+        .success()
+        .stderr(contains(
+            "warning: bin local-lib of local-lib points outside the package (",
+        ))
+        .stderr(contains(
+            "warning: bin git-lib of git-lib points outside the package (",
+        ));
 
     for name in ["local-lib", "git-lib"] {
         let link = project.path().join("node_modules/.bin").join(name);

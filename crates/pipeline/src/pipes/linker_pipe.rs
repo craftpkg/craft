@@ -13,6 +13,7 @@ use resolver::{
     ResolvedNode,
 };
 
+use super::bin_modes::OwnFiles;
 use super::bins::package_bins;
 use super::prune::{KeptLinks, prune_to_graph};
 use super::real_paths::RealPaths;
@@ -167,8 +168,19 @@ impl LinkerPipe {
                 continue;
             };
             let package_dir = node_modules.join(&edge.name);
+            let bins = package_bins(package_name, manifest, &package_dir);
+            if bins.is_empty() {
+                continue;
+            }
+            let (own_files, label) = match &edge.target {
+                EdgeTarget::Package(_) => (OwnFiles::of_package(&package_dir).await, package_name),
+                EdgeTarget::Importer(id) => (
+                    OwnFiles::of_member(&self.context, &package_dir).await,
+                    manifest.name.as_deref().unwrap_or(id),
+                ),
+            };
 
-            for (bin_name, bin_path) in package_bins(package_name, manifest, &package_dir) {
+            for (bin_name, bin_path) in bins {
                 if let Some(owner) = owners.get(&bin_name) {
                     self.context.reporter.warn(format!(
                         "bin {bin_name} of {} conflicts with {owner}; keeping {owner}'s",
@@ -177,8 +189,12 @@ impl LinkerPipe {
                     continue;
                 }
 
-                fsutil::link_bin(&package_dir, &bin_path, &bin_dir.join(&bin_name)).await?;
-                debug::info!("Linked bin {bin_name} -> {bin_path:?} in {package_dir:?}");
+                let source = package_dir.join(&bin_path);
+                fsutil::link_bin(&source, &bin_dir.join(&bin_name)).await?;
+                own_files
+                    .make_executable(&self.context, label, &bin_name, &source)
+                    .await;
+                debug::info!("Linked bin {} -> {:?}", bin_name, source);
                 owners.insert(bin_name, &edge.name);
             }
         }

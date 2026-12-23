@@ -8,6 +8,7 @@ use package::{PackageJson, ProjectGraph, ROOT_DIR, Workspace, WorkspacePackage};
 use process::{Process, ScriptPackage};
 use resolver::{ArtifactSource, DependencyKind, NodeId, ResolutionGraph, ResolvedNode};
 
+use super::bin_modes::OwnFiles;
 use super::bins::package_bins;
 use super::virtual_store::VirtualStore;
 
@@ -324,7 +325,7 @@ pub async fn run_member_scripts(context: &Context, workspace: &Workspace) -> Res
             .into_iter()
             .filter(|member| !graph.dependents(&member.dir).is_empty());
         for member in used {
-            make_bins_executable(workspace, member).await;
+            make_bins_executable(context, workspace, member).await;
         }
     }
     Ok(())
@@ -347,10 +348,18 @@ async fn run_scripts_of(
 }
 
 /// Linking made the bins that existed executable; a script may have built the others since.
-async fn make_bins_executable(workspace: &Workspace, member: &WorkspacePackage) {
+async fn make_bins_executable(context: &Context, workspace: &Workspace, member: &WorkspacePackage) {
     let dir = workspace.dir_of(member);
-    for bin in package_bins(member.display_name(), &member.manifest, &dir).into_values() {
-        fsutil::make_executable(&dir, &bin).await;
+    let name = member.display_name();
+    let bins = package_bins(name, &member.manifest, &dir);
+    if bins.is_empty() {
+        return;
+    }
+    let own_files = OwnFiles::of_member(context, &dir).await;
+    for (bin_name, bin) in bins {
+        own_files
+            .make_executable(context, name, &bin_name, &dir.join(bin))
+            .await;
     }
 }
 
