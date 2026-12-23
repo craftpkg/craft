@@ -14,8 +14,8 @@ const BUILT_MARKER: &str = ".built";
 /// filesystem name limits.
 const MAX_ENTRY_NAME_LENGTH: usize = 120;
 
-/// The `node_modules/.craft` of the project or workspace root: one directory per resolved package, holding the package
-/// itself plus links to its dependencies.
+/// The `node_modules/.craft` of the project or workspace root: one directory per resolved
+/// package, holding the package itself plus links to its dependencies.
 pub(crate) struct VirtualStore {
     root: PathBuf,
 }

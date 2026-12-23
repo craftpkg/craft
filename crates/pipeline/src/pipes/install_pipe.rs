@@ -300,7 +300,9 @@ impl InstallPipe {
 
 impl Pipeline<ResolutionGraph> for InstallPipe {
     async fn run(&self) -> Result<ResolutionGraph> {
-        debug::trace!("Installing packages: {:?}", self.importers);
+        for importer in &self.importers {
+            debug::trace!("Installing for {}: {:?}", importer.id, importer.packages);
+        }
 
         // Clone packages to avoid lifetime issues with async closures
         let requests: Vec<(String, InstallPackage)> = self
