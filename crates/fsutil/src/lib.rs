@@ -8,7 +8,8 @@ mod shims;
 mod write;
 
 pub use bins::{
-    bin_command, bin_names, bin_target, is_executable, link_bin, make_executable, remove_bin,
+    bin_command, bin_names, bin_target, is_executable, link_bin, make_executable, refresh_bins,
+    remove_bin,
 };
 pub use copy::{import_dir, replace_with_copy};
 pub use links::{

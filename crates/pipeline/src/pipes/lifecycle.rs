@@ -321,11 +321,18 @@ pub async fn run_member_scripts(context: &Context, workspace: &Workspace) -> Res
             .await;
         results.into_values().collect::<Result<()>>()?;
 
-        let used = level
-            .into_iter()
-            .filter(|member| !graph.dependents(&member.dir).is_empty());
-        for member in used {
+        let mut dependents = BTreeSet::new();
+        for member in level {
+            let dependents_of_member = graph.dependents(&member.dir);
+            if dependents_of_member.is_empty() {
+                continue;
+            }
             make_bins_executable(context, workspace, member).await;
+            dependents.extend(dependents_of_member);
+        }
+        for dir in dependents {
+            let bin_dir = workspace.root.join(dir).join("node_modules/.bin");
+            fsutil::refresh_bins(&bin_dir).await?;
         }
     }
     Ok(())

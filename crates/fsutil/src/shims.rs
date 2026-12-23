@@ -2,9 +2,40 @@
 //! symlinks need Developer Mode. Each runs the bin's shebang program, preferring one installed
 //! beside the shim, so `#!/usr/bin/env node` scripts work from cmd, PowerShell and Git Bash.
 
+use std::io::{ErrorKind, Read};
+use std::path::Path;
+
+/// The program that runs the bin `source`, with its arguments: the one its shebang names, or Node
+/// for a script that isn't there yet, such as one a workspace package still has to build. `None`
+/// for a file that runs by itself.
+pub(crate) fn program_for(source: &Path) -> Option<(String, String)> {
+    match first_line(source) {
+        Ok(line) => shebang_program(&line),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            is_node_script(source).then(|| ("node".to_string(), String::new()))
+        }
+        Err(_) => None,
+    }
+}
+
+fn is_node_script(file: &Path) -> bool {
+    file.extension().is_some_and(|extension| {
+        ["js", "cjs", "mjs"]
+            .iter()
+            .any(|script| extension.eq_ignore_ascii_case(script))
+    })
+}
+
+fn first_line(file: &Path) -> std::io::Result<String> {
+    let mut head = [0; 256];
+    let read = std::fs::File::open(file)?.read(&mut head)?;
+    let head = String::from_utf8_lossy(&head[..read]);
+    Ok(head.lines().next().unwrap_or_default().to_string())
+}
+
 /// The program a bin's shebang names, with its arguments: `#!/usr/bin/env -S node --flag`
 /// is `node` and `--flag`. `None` for a file without a shebang, such as an `.exe`.
-pub(crate) fn shebang_program(first_line: &str) -> Option<(String, String)> {
+fn shebang_program(first_line: &str) -> Option<(String, String)> {
     let command = first_line.strip_prefix("#!")?.trim();
     let mut words = command.split_whitespace().peekable();
     let interpreter = words.next()?;
@@ -115,6 +146,38 @@ mod tests {
         for (line, expected) in cases {
             let expected = expected.map(|(program, args)| (program.to_string(), args.to_string()));
             assert_eq!(shebang_program(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn test_a_script_that_is_not_built_yet_runs_with_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let program_of = |file: &str| program_for(&dir.path().join(file));
+
+        for file in ["cli.js", "cli.cjs", "dist/cli.mjs", "CLI.JS"] {
+            assert_eq!(program_of(file), Some(node()), "{file}");
+        }
+        for file in ["cli", "tool.exe", "cli.sh"] {
+            assert_eq!(program_of(file), None, "{file}");
+        }
+    }
+
+    #[test]
+    fn test_a_built_script_runs_with_what_its_shebang_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("cli.js");
+
+        for (content, expected) in [
+            (
+                "#!/usr/bin/env -S node --no-warnings\nmain();\n",
+                Some(("node", "--no-warnings")),
+            ),
+            ("#!/usr/bin/env bun\r\nmain();\r\n", Some(("bun", ""))),
+            ("main();\n", None),
+        ] {
+            std::fs::write(&script, content).unwrap();
+            let expected = expected.map(|(program, args)| (program.to_string(), args.to_string()));
+            assert_eq!(program_for(&script), expected, "{content}");
         }
     }
 
