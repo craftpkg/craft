@@ -84,15 +84,13 @@ mod platform {
     use std::io::{self, Read};
     use std::path::{Path, PathBuf};
 
-    use crate::links::{ensure_dir_inner, remove_entry_inner};
+    use crate::links::{ensure_parent_dir, remove_entry_inner};
     use crate::{normalize_lexically, relative_target, shims, write::write_if_changed_inner};
 
     const SHIM_EXTENSIONS: [&str; 2] = ["cmd", "ps1"];
 
     pub(super) async fn link_bin(source: &Path, link: &Path) -> io::Result<()> {
-        if let Some(parent) = link.parent() {
-            ensure_dir_inner(parent).await?;
-        }
+        ensure_parent_dir(link).await?;
         let target = relative_target(link, source)
             .to_string_lossy()
             .replace('\\', "/");
