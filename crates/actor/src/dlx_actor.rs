@@ -10,6 +10,7 @@ use progress::{OutputMode, Reporter};
 use resolver::short_hash;
 use serde_json::json;
 
+use crate::scripts::ensure_executable;
 use crate::{InstallActor, InstallOptions};
 
 #[derive(Debug)]
@@ -61,6 +62,7 @@ impl Actor<DlxPayload> for DlxActor {
         if !bin.is_file() {
             return Err(ScriptError::BinNotFound { name: bin_name }.into());
         }
+        ensure_executable(&bin_name, &bin).await?;
         self.run_bin(&bin, &bin_name, &dir).await
     }
 }

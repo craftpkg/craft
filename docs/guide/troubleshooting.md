@@ -56,11 +56,10 @@ A frozen install (`craft ci`, `--frozen-lockfile`, or any install with `CI` set)
 
 A member of a [workspace](./workspaces) has its own `craft.lock`, usually from before it joined. Only the root's is used. Delete the member's.
 
-### `Permission denied` when running a workspace bin
+### `… isn't executable` when running a workspace bin
 
 ```text
-error: failed to start /work/acme/apps/web/node_modules/.bin/ui
-  caused by: Permission denied (os error 13)
+error: ui isn't executable; run "chmod +x /work/acme/packages/ui/dist/cli.js" or let the package's build set it
 ```
 
 The bin was built after the install and isn't executable. Run `craft ci`, or have the build run `chmod +x`. See [Workspaces](./workspaces#bins-that-are-built).

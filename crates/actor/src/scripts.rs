@@ -1,4 +1,6 @@
-use contract::{Context, Pipeline, Result};
+use std::path::Path;
+
+use contract::{Context, Pipeline, Result, ScriptError};
 use package::PackageJson;
 use pipeline::{
     LifecyclePipe, ScriptPolicy, forget_installed_state, run_member_scripts, run_project_scripts,
@@ -36,6 +38,19 @@ pub(crate) async fn run_install_scripts(
             "the next install may wrongly find nothing to do: {forget_error}"
         ))),
     }
+}
+
+/// Fails when nobody may execute the bin `name`, naming the file that `bin` leads to.
+pub(crate) async fn ensure_executable(name: &str, bin: &Path) -> Result<()> {
+    if fsutil::is_executable(bin).await {
+        return Ok(());
+    }
+    let file = tokio::fs::canonicalize(bin).await?;
+    Err(ScriptError::NotExecutable {
+        name: name.to_string(),
+        file: file.display().to_string(),
+    }
+    .into())
 }
 
 async fn run_scripts(

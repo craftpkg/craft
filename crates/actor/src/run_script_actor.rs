@@ -5,6 +5,8 @@ use contract::{Actor, Context, PackageError, Result, ScriptError};
 use package::PackageJson;
 use process::{Process, ScriptPackage};
 
+use crate::scripts::ensure_executable;
+
 #[derive(Debug)]
 pub struct RunScriptActorPayload {
     pub script: String,
@@ -44,6 +46,7 @@ impl Actor<RunScriptActorPayload> for RunScriptActor {
             return self.run_lifecycle(name, &scripts, manifest.as_ref()).await;
         }
         if let Some(bin) = find_bin(&self.context.invocation_dir, name) {
+            ensure_executable(name, &bin).await?;
             debug::info!("Running bin {}", bin.display());
             let process = Process::new(&bin).args(&self.payload.args);
             let dir = &self.context.invocation_dir;
