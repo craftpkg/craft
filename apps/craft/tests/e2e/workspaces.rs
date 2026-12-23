@@ -1895,7 +1895,10 @@ fn refuses_a_stray_member_lockfile() {
         &["update"],
         &["add", "ms"],
         &["remove", "@acme/ui"],
+        &["trust", "ms"],
         &["outdated"],
+        &["list"],
+        &["why", "ms"],
     ] {
         for start in [".", "packages/ui"] {
             project
@@ -2729,6 +2732,282 @@ fn remove_deletes_nothing_when_a_file_cannot_be_read() {
     single.write_file("package.json", "{ broken");
     single.craft().args(["remove", "ms"]).assert().failure();
     assert!(!missing(&single, "node_modules/ms"));
+}
+
+/// `packages/ui`, whose manifest gets `fields` too, needs `native`, which has an install script
+/// that writes [`BUILT`].
+fn workspace_with_native(registry: &MockRegistry, fields: Value) -> Project {
+    registry.publish(PackageFixture::new("native", "1.0.0").manifest_field(
+        "scripts",
+        json!({ "postinstall": create_file_script("built") }),
+    ));
+    let mut ui = manifest_with("ui", json!({ "native": "^1.0.0" }));
+    for (key, value) in fields.as_object().expect("fields are an object") {
+        ui[key] = value.clone();
+    }
+    Project::workspace(
+        registry,
+        repo_json(json!({})),
+        &[("packages/ui", ui), ("packages/a", json!({ "name": "a" }))],
+    )
+}
+
+const BUILT: &str = "packages/ui/node_modules/native/built";
+
+#[test]
+fn trust_writes_to_the_root() {
+    let registry = MockRegistry::start();
+    let project = workspace_with_native(&registry, json!({}));
+    project
+        .craft_in("packages/ui")
+        .arg("install")
+        .assert()
+        .success()
+        .stderr(contains(
+            "\"trustedDependencies\" in the workspace root's package.json",
+        ));
+    let member = project.read_file("packages/ui/package.json");
+    assert!(missing(&project, BUILT));
+
+    project
+        .craft_in("packages/ui")
+        .args(["trust", "native"])
+        .assert()
+        .success()
+        .stdout(contains("Trusted native").and(contains("Ran install scripts of native@1.0.0")));
+
+    assert_eq!(
+        project.package_json()["trustedDependencies"],
+        json!(["native"])
+    );
+    assert_eq!(project.read_file("packages/ui/package.json"), member);
+    assert!(!missing(&project, BUILT));
+}
+
+#[test]
+fn trust_changes_nothing_when_a_member_cannot_be_read() {
+    let registry = MockRegistry::start();
+    let project = workspace_with_native(&registry, json!({}));
+    let root = project.read_file("package.json");
+    project.write_file("packages/a/package.json", "{ broken");
+
+    project
+        .craft_in("packages/ui")
+        .args(["trust", "native"])
+        .assert()
+        .failure()
+        .stderr(contains("packages/a/package.json"));
+
+    assert_eq!(project.read_file("package.json"), root);
+}
+
+#[test]
+fn a_members_trusted_dependencies_are_ignored() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "1.0.0"));
+    let project = workspace_with_native(&registry, json!({ "trustedDependencies": ["native"] }));
+    let commands: [(&[&str], usize); 9] = [
+        (&["install"], 1),
+        (&["ci"], 1),
+        (&["add", "ms"], 1),
+        (&["update"], 1),
+        (&["trust", "ms"], 1),
+        (&["remove", "ms"], 0),
+        (&["outdated"], 0),
+        (&["list"], 0),
+        (&["why", "native"], 0),
+    ];
+
+    for (args, warnings) in commands {
+        let output = project
+            .craft_in("packages/ui")
+            .args(args)
+            .assert()
+            .success();
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr).into_owned();
+
+        let count = stderr
+            .matches("ignoring trustedDependencies in packages/ui/package.json")
+            .count();
+        assert_eq!(count, warnings, "{args:?}: {stderr}");
+        assert!(missing(&project, BUILT), "{args:?}");
+    }
+}
+
+/// `apps/web` links `@acme/ui`, also as `kit`, and needs `debug`, which needs `ms`. `packages/ui`
+/// needs `ms` and `zod`.
+fn workspace_to_inspect(registry: &MockRegistry) -> Project {
+    registry
+        .publish(PackageFixture::new("ms", "2.0.0"))
+        .publish(PackageFixture::new("zod", "3.0.0"))
+        .publish(PackageFixture::new("debug", "4.0.0").dependency("ms", "^2.0.0"));
+    let web = json!({
+        "@acme/ui": "workspace:^",
+        "debug": "^4.0.0",
+        "kit": "workspace:@acme/ui@*",
+    });
+    let mut ui = manifest_with("@acme/ui", json!({ "ms": "^2.0.0", "zod": "^3.0.0" }));
+    ui["version"] = json!("1.0.0");
+    let project = Project::workspace(
+        registry,
+        repo_json(json!({ "ms": "^2.0.0" })),
+        &[("apps/web", manifest_with("web", web)), ("packages/ui", ui)],
+    );
+    project.craft().arg("install").assert().success();
+    project
+}
+
+#[test]
+fn list_and_why_answer_for_the_current_member() {
+    let registry = MockRegistry::start();
+    let project = workspace_to_inspect(&registry);
+    let web_list = "dependencies:\n@acme/ui (workspace: packages/ui)\ndebug 4.0.0\n└── ms 2.0.0\nkit (workspace: packages/ui)\n";
+    let cases: [(&str, &[&str], &str); 9] = [
+        ("apps/web", &["list", "--depth", "1"], web_list),
+        (
+            "packages/ui",
+            &["list"],
+            "dependencies:\nms 2.0.0\nzod 3.0.0\n",
+        ),
+        (".", &["list"], "dependencies:\nms 2.0.0\n"),
+        ("apps", &["list"], "dependencies:\nms 2.0.0\n"),
+        (
+            "apps/web",
+            &["why", "ms"],
+            "ms 2.0.0\n  dependencies: debug 4.0.0 → ms 2.0.0\n",
+        ),
+        (
+            "packages/ui",
+            &["why", "ms"],
+            "ms 2.0.0\n  dependencies: ms 2.0.0\n",
+        ),
+        ("apps/web", &["why", "zod"], "zod is not installed\n"),
+        (
+            "apps/web",
+            &["why", "@acme/ui"],
+            "@acme/ui (workspace: packages/ui)\n  dependencies: @acme/ui (workspace: packages/ui)\n  dependencies: kit (workspace: packages/ui)\n",
+        ),
+        (".", &["why", "@acme/ui"], "@acme/ui is not installed\n"),
+    ];
+
+    for (dir, args, stdout) in cases {
+        project
+            .craft_in(dir)
+            .args(args)
+            .assert()
+            .success()
+            .stdout(stdout)
+            .stderr("");
+    }
+}
+
+#[test]
+fn questions_about_a_member_that_is_not_locked_ask_for_an_install() {
+    let registry = MockRegistry::start();
+    let project = workspace_to_inspect(&registry);
+    project.write_file(
+        "packages/new/package.json",
+        &manifest_with("new", json!({ "ms": "^2.0.0" })).to_string(),
+    );
+
+    for args in [&["list"][..], &["why", "ms"], &["outdated"]] {
+        project
+            .craft_in("packages/new")
+            .args(args)
+            .assert()
+            .failure()
+            .stderr("error: packages/new is not in craft.lock; run `craft install` to update it\n");
+    }
+}
+
+#[test]
+fn list_and_why_print_no_install_warnings() {
+    let registry = MockRegistry::start();
+    let link = |name: &str, to: &str| manifest_with(name, json!({ to: "workspace:*" }));
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[
+            ("packages/a", link("a", "b")),
+            ("packages/b", link("b", "a")),
+        ],
+    );
+    project
+        .craft()
+        .arg("install")
+        .assert()
+        .success()
+        .stderr(contains("in a cycle"));
+
+    for args in [&["list"][..], &["why", "b"], &["outdated"]] {
+        project
+            .craft_in("packages/a")
+            .args(args)
+            .assert()
+            .success()
+            .stderr("");
+    }
+}
+
+#[test]
+fn list_and_why_need_only_the_lockfile_of_a_single_project() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.0.0"));
+    let project = Project::new(&registry, manifest_with("app", json!({ "ms": "^2.0.0" })));
+    project.craft().arg("install").assert().success();
+    let assert_answers = || {
+        for (args, stdout) in [
+            (&["list"][..], "dependencies:\nms 2.0.0\n"),
+            (&["why", "ms"], "ms 2.0.0\n  dependencies: ms 2.0.0\n"),
+        ] {
+            project
+                .craft()
+                .args(args)
+                .assert()
+                .success()
+                .stdout(stdout)
+                .stderr("");
+        }
+    };
+
+    project.write_file("package.json", "{ broken");
+    assert_answers();
+    std::fs::remove_file(project.path().join("package.json")).expect("remove package.json");
+    assert_answers();
+}
+
+#[test]
+fn outdated_reads_the_root_lockfile_and_skips_local_links() {
+    let registry = MockRegistry::start();
+    let project = workspace_to_inspect(&registry);
+    registry
+        .publish(PackageFixture::new("@acme/ui", "9.0.0"))
+        .publish(PackageFixture::new("debug", "4.1.0"))
+        .publish(PackageFixture::new("zod", "4.0.0"));
+    let mut web = json_file(&project, "apps/web/package.json");
+    web["dependencies"]["@acme/ui"] = json!("^1.0.0");
+    project.write_file("apps/web/package.json", &web.to_string());
+    project.craft().arg("install").assert().success();
+    assert_eq!(
+        locked(&project, "apps/web", "@acme/ui"),
+        "workspace:packages/ui"
+    );
+
+    for (dir, row) in [
+        ("apps/web", "debug    4.0.0    4.1.0   4.1.0   dependencies"),
+        (
+            "packages/ui",
+            "zod      3.0.0    3.0.0   4.0.0   dependencies",
+        ),
+    ] {
+        project
+            .craft_in(dir)
+            .arg("outdated")
+            .assert()
+            .success()
+            .stdout(format!("Package  Current  Wanted  Latest  Type\n{row}\n"))
+            .stderr("");
+    }
 }
 
 /// Writes a script that prints `text`, marked executable as build tools do for bins.

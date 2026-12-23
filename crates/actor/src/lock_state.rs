@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use contract::{Context, Result, WorkspaceError};
+use contract::{Context, LockfileError, Result, WorkspaceError};
 use lockfile::{Importer, LockedDependency, LockedSource, Lockfile, ROOT_IMPORTER};
 use node_semver::Version;
 use package::{
@@ -11,6 +11,21 @@ use resolver::ResolutionGraph;
 
 use crate::active_workspace::installed_dependencies;
 use crate::install_actor::manifest_packages;
+
+/// What craft.lock records for the package `id`. A member it doesn't know was added after the last
+/// install.
+pub(crate) fn locked_importer<'a>(
+    lockfile: &'a Lockfile,
+    id: &str,
+) -> Result<Option<&'a Importer>> {
+    let importer = lockfile.importer(id);
+    let is_new_member = importer.is_none() && id != ROOT_IMPORTER;
+    if is_new_member {
+        let dependency = id.to_string();
+        return Err(LockfileError::NotLocked { dependency }.into());
+    }
+    Ok(importer)
+}
 
 /// Besides the lockfile, what decides whether `node_modules` is current: which install scripts
 /// may run, and which dev dependencies were left out.

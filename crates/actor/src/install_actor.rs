@@ -41,6 +41,7 @@ impl Actor<InstallOptions> for InstallActor {
         let started = Instant::now();
         let active = ActiveWorkspace::load(&self.context)?;
         active.warn_about_ignored_npmrc(&self.context);
+        active.warn_about_ignored_trust(&self.context);
         let workspace = &active.workspace;
         let root_manifest = active.root_manifest()?;
         let lockfile = Lockfile::load(&self.context.root).await?;

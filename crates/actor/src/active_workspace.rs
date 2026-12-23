@@ -22,22 +22,28 @@ pub(crate) struct ActiveWorkspace {
 }
 
 impl ActiveWorkspace {
-    /// Discovers the workspace, warning about problems that don't stop an install. A craft.lock in
-    /// a member's directory does stop it, since only the root's is used.
+    /// [`ActiveWorkspace::discover`], warning about problems that don't stop an install.
     pub fn load(context: &Context) -> Result<Self> {
-        let workspace = Workspace::discover(&context.root)?;
-        refuse_stray_lockfiles(&workspace)?;
-        protect_sources(&workspace);
-        for warning in &workspace.warnings {
+        let active = Self::discover(context)?;
+        for warning in &active.workspace.warnings {
             context.reporter.warn(warning);
         }
-        let graph = ProjectGraph::new(&workspace);
+        let graph = ProjectGraph::new(&active.workspace);
         for members in graph.cycles() {
             context.reporter.warn(format!(
                 "workspace packages depend on each other in a cycle: {}",
                 cycle_path(&graph, &members).join(" → ")
             ));
         }
+        Ok(active)
+    }
+
+    /// Discovers the workspace without a word. A craft.lock in a member's directory is an error,
+    /// since only the root's is used.
+    pub fn discover(context: &Context) -> Result<Self> {
+        let workspace = Workspace::discover(&context.root)?;
+        refuse_stray_lockfiles(&workspace)?;
+        protect_sources(&workspace);
         let target = workspace
             .containing(&context.project)
             .map_or(ROOT_IMPORTER, |package| &package.dir)
@@ -51,6 +57,19 @@ impl ActiveWorkspace {
             if self.workspace.dir_of(package).join(".npmrc").is_file() {
                 context.reporter.warn(format!(
                     "ignoring {}/.npmrc: a workspace uses the .npmrc at its root",
+                    package.dir
+                ));
+            }
+        }
+    }
+
+    /// For commands that run install scripts: names each member that lists `trustedDependencies`,
+    /// which only count in the root's package.json.
+    pub fn warn_about_ignored_trust(&self, context: &Context) {
+        for package in members(&self.workspace) {
+            if !package.manifest.trusted_dependencies().is_empty() {
+                context.reporter.warn(format!(
+                    "ignoring trustedDependencies in {}/package.json: a workspace uses those in the package.json at its root",
                     package.dir
                 ));
             }

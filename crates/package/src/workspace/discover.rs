@@ -30,6 +30,11 @@ pub struct WorkspacePackage {
 }
 
 impl Workspace {
+    /// Whether the package.json in `root` has a `workspaces` field. One that can't be read doesn't.
+    pub fn is_declared_in(root: &Path) -> bool {
+        declared_workspaces(root).is_some()
+    }
+
     pub fn discover(root: &Path) -> Result<Self> {
         let root_manifest = read_manifest(root)?;
         let globs = root_manifest.workspace_patterns().unwrap_or_default();

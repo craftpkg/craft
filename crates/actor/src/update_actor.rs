@@ -43,6 +43,7 @@ impl Actor<UpdatePayload> for UpdateActor {
         let package_json_path = self.context.project_package_json();
         let active = ActiveWorkspace::load(&self.context)?;
         active.warn_about_ignored_npmrc(&self.context);
+        active.warn_about_ignored_trust(&self.context);
         let mut manifest = ProjectManifest::open(&package_json_path).await?;
         let lockfile = Lockfile::load(&self.context.root).await?;
         let declared = manifest_packages(active.target_manifest()?);

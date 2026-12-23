@@ -52,6 +52,7 @@ impl Actor<AddActorPayload> for AddPackageActor {
         let mut manifest = ProjectManifest::open(&package_json_path).await?;
         let active = ActiveWorkspace::load(&self.context)?;
         active.warn_about_ignored_npmrc(&self.context);
+        active.warn_about_ignored_trust(&self.context);
 
         let lockfile = Lockfile::load(&self.context.root).await?;
         let added: Vec<InstallPackage> = self

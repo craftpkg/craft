@@ -27,8 +27,14 @@ pub(crate) async fn run_install_scripts(
         .run()
         .await?;
     if !report.skipped.is_empty() {
+        let is_started_in_member = context.project != context.root;
+        let manifest = if is_started_in_member {
+            "the workspace root's package.json"
+        } else {
+            "package.json"
+        };
         context.reporter.warn(format!(
-            "skipped install scripts of {} not in trustedDependencies: {}\n  to allow them, add their names to \"trustedDependencies\" in package.json and run `craft install`",
+            "skipped install scripts of {} not in trustedDependencies: {}\n  to allow them, add their names to \"trustedDependencies\" in {manifest} and run `craft install`",
             packages(report.skipped.len()),
             report.skipped.join(", ")
         ));
