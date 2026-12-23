@@ -456,6 +456,10 @@ mod tests {
             edge("ms", EdgeTarget::Package(ms.clone())),
             edge("ui", EdgeTarget::Importer("packages/ui".to_string())),
         ];
+        let peer = Edge {
+            kind: DependencyKind::Peer,
+            ..edge("ui", EdgeTarget::Importer("packages/ui".to_string()))
+        };
         let mut graph = ResolutionGraph {
             importers: BTreeMap::from([
                 ("apps/web".to_string(), importer("apps/web", web)),
@@ -465,7 +469,7 @@ mod tests {
                 ms,
                 ResolvedNode {
                     artifact,
-                    dependencies: vec![],
+                    dependencies: vec![peer],
                     peers: vec![],
                 },
             )]),
@@ -479,7 +483,10 @@ mod tests {
             repo.path().join("packages/ui").canonicalize()?
         );
         let store = repo.path().join("node_modules/.craft");
-        assert!(store.join("ms@2.1.3").exists());
+        assert_eq!(
+            store.join("ms@2.1.3/node_modules/ui").canonicalize()?,
+            repo.path().join("packages/ui").canonicalize()?
+        );
         assert!(!web_modules.join(".craft").exists());
 
         graph

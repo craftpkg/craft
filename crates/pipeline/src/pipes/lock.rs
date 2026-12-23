@@ -124,7 +124,7 @@ fn locked_source(artifact: &ResolvedArtifact, root: &Path) -> LockedSource {
 
 /// Node ids of local packages embed absolute paths; the lockfile keys them relative to its own
 /// directory instead, with `/` separators so the file is the same on every platform.
-fn lock_key(id: &NodeId, root: &Path) -> String {
+pub(super) fn lock_key(id: &NodeId, root: &Path) -> String {
     let root_prefix = format!("{}/", root.display()).replace('\\', "/");
     id.to_string()
         .replace('\\', "/")
@@ -268,6 +268,16 @@ mod tests {
             target: EdgeTarget::Importer("packages/ui".to_string()),
             kind: DependencyKind::Production,
         };
+        let peer_link = Edge {
+            spec: None,
+            kind: DependencyKind::Peer,
+            ..link.clone()
+        };
+        let plugin = NodeId::new("plugin", "1.0.0")
+            .with_peers([&NodeId::workspace("@acme/ui", "packages/ui")]);
+        let registry = ArtifactSource::Registry {
+            tarball_url: String::new(),
+        };
         let graph = ResolutionGraph {
             importers: BTreeMap::from([
                 (
@@ -279,7 +289,7 @@ mod tests {
                     importer("/work/repo/packages/ui", vec![]),
                 ),
             ]),
-            nodes: BTreeMap::new(),
+            nodes: BTreeMap::from([(plugin, node("plugin", "1.0.0", registry, vec![peer_link]))]),
         };
 
         let lockfile = lockfile_from_graph(&graph, &Specifiers::new(), Path::new("/work/repo"));
@@ -293,7 +303,11 @@ mod tests {
             }
         );
         assert_eq!(lockfile.importer("packages/ui"), Some(&Importer::default()));
-        assert!(lockfile.packages.is_empty());
+        let plugin = &lockfile.packages["plugin@1.0.0_@acme/ui@workspace:packages/ui"];
+        assert_eq!(
+            plugin.peer_dependencies["@acme/ui"],
+            "workspace:packages/ui"
+        );
     }
 
     #[test]

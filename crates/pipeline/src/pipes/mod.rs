@@ -1,5 +1,7 @@
 mod bins;
+mod importer_peers;
 pub mod install_pipe;
+mod instance_ids;
 mod lifecycle;
 pub mod linker_pipe;
 mod lock;
