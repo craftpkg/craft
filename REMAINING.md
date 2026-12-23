@@ -99,7 +99,8 @@ no lifecycle scripts, `craft run` doesn't put `.bin` on `PATH`.
 | 6.4 | Windows support (shims, junctions) | P2 | [x] |
 | 6.5 | Release & docs accuracy | P2 | [x] |
 | **Phase 7 — Later** | | | |
-| 7.x | Workspaces, `package-lock.json` import, overrides, `dlx`, global installs | — | [ ] |
+| 7.W | Workspaces and the task runner: tracked in [WORKSPACES.md](./WORKSPACES.md) | — | [ ] |
+| 7.x | `package-lock.json` import, overrides, `dlx`, global installs | — | [ ] |
 
 ---
 
@@ -847,7 +848,8 @@ Once a cached packument is older than its `max-age` (300 s on the npm registry),
 
 ## Phase 7 — Later
 
-- Workspaces (`workspaces` field, `workspace:` protocol, `--filter`, `importers` in lockfile).
+- Workspaces: `workspaces` field, `workspace:` protocol, `--filter`, `importers` in the lockfile, plus a built-in task
+  runner with caching and `--affected`. Planned task by task in [WORKSPACES.md](./WORKSPACES.md) (W0–W7).
 - Import `package-lock.json` / `yarn.lock` / `pnpm-lock.yaml` for migration.
 - `overrides` / `resolutions`.
 - Global installs (`craft add -g`), `craft link` for local development.
