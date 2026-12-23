@@ -491,8 +491,24 @@ fn commit_all(repository: &std::path::Path, message: &str) {
     git(repository, &["commit", "--quiet", "--message", message]);
 }
 
+/// Set by git for the hooks it runs, where they would point these commands at the outer repository.
+const REPOSITORY_VARIABLES: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
+
 fn git(repository: &std::path::Path, args: &[&str]) {
-    let status = std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    for variable in REPOSITORY_VARIABLES {
+        command.env_remove(variable);
+    }
+    let status = command
         .args([
             "-c",
             "user.name=craft",
@@ -503,9 +519,6 @@ fn git(repository: &std::path::Path, args: &[&str]) {
         .args(args)
         .current_dir(repository)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .status()
         .expect("git is required to run the e2e tests");
     assert!(status.success(), "git {args:?} failed");

@@ -119,14 +119,12 @@ impl GitSpec {
     /// come from any package's manifest, so they can't be trusted.
     pub fn check(&self) -> Result<()> {
         let url = &self.clone_url;
+        // Git decodes a URL before it looks for the host, but not a `git@host:path` address.
         let address = match url.split_once("://") {
-            _ if url.starts_with("git@") => url,
-            Some((protocol, address)) if PROTOCOLS.contains(&protocol) => address,
+            _ if url.starts_with("git@") => url.clone(),
+            Some((protocol, address)) if PROTOCOLS.contains(&protocol) => percent_decode(address),
             _ => bail!("{url} is not a {} URL", PROTOCOLS.join(", ")),
         };
-        // Git decodes the URL before it looks for the host, and takes an IPv6 host out of its
-        // brackets.
-        let address = percent_decode(address);
         let authority = address.split('/').next().unwrap_or_default();
         let host = authority.rsplit('@').next().unwrap_or_default();
         if is_option(host) {
@@ -259,7 +257,8 @@ async fn git(args: &[&str], dir: Option<&Path>) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Whether ssh would take a part of an address, without its brackets, for an option.
+/// Whether ssh would take a part of an address for an option. Git takes an IPv6 host out of its
+/// brackets.
 fn is_option(part: &str) -> bool {
     part.trim_start_matches('[').starts_with('-')
 }
@@ -271,6 +270,7 @@ fn percent_decode(text: &str) -> String {
     for part in parts {
         let byte = part
             .get(..2)
+            .filter(|digits| digits.chars().all(|digit| digit.is_ascii_hexdigit()))
             .and_then(|digits| u8::from_str_radix(digits, 16).ok());
         match byte {
             Some(byte) => {
@@ -433,6 +433,7 @@ mod tests {
             "github:user/repo",
             "gist:abc123",
             "git@github.com:user/repo.git",
+            "git@%2Dhost:user/repo.git",
             "git://example.com/repo.git",
             "git+https://token@example.com/repo.git#feature/-x",
             "git+https://-token@example.com/repo.git",
@@ -478,6 +479,7 @@ mod tests {
         assert_eq!(percent_decode("a%2Db%2d%C3%A9"), "a-b-é");
         assert_eq!(percent_decode("100%, %zz, %é%2"), "100%, %zz, %é%2");
         assert_eq!(percent_decode("%252D"), "%2D");
+        assert_eq!(percent_decode("%+5%-5% 5"), "%+5%-5% 5");
     }
 
     #[test]
