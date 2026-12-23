@@ -1,18 +1,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Context as _;
 use contract::{Context, Pipeline, PlatformError, Result};
+use fsutil::Protection;
 use futures::stream::{self, StreamExt};
 use lockfile::ROOT_IMPORTER;
 use node_semver::Version;
+use package::PackageJson;
 use resolver::{
-    ArtifactSource, DependencyKind, Edge, EdgeTarget, NodeId, ResolutionGraph, ResolvedNode,
+    ArtifactSource, DependencyKind, Edge, EdgeTarget, GraphImporter, NodeId, ResolutionGraph,
+    ResolvedNode,
 };
 
 use super::bins::package_bins;
 use super::prune::{KeptLinks, prune_to_graph};
-use super::virtual_store::{VirtualStore, entry_name};
+use super::real_paths::RealPaths;
+use super::virtual_store::{VIRTUAL_STORE_DIR, VirtualStore, entry_name};
 
 const LINK_CONCURRENCY: usize = 16;
 const COPY_EXCLUDED: [&str; 2] = ["node_modules", ".git"];
@@ -55,7 +59,12 @@ impl LinkerPipe {
     }
 
     /// Links a package's dependencies beside it in its virtual store entry.
-    async fn link_dependencies(&self, node_id: &NodeId, node: &ResolvedNode) -> Result<()> {
+    async fn link_dependencies(
+        &self,
+        node_id: &NodeId,
+        node: &ResolvedNode,
+        paths: &RealPaths,
+    ) -> Result<()> {
         let is_link = matches!(node.artifact.source, ArtifactSource::Link { .. });
         if is_link || node.dependencies.is_empty() {
             return Ok(());
@@ -70,7 +79,7 @@ impl LinkerPipe {
             if !self.is_installable(edge, &node_id.to_string())? {
                 continue;
             }
-            self.link_edge(edge, &modules_dir).await?;
+            self.link_edge(edge, &modules_dir, paths).await?;
         }
         Ok(())
     }
@@ -87,15 +96,17 @@ impl LinkerPipe {
     }
 
     /// Links `<modules_dir>/<edge.name>` to what the edge resolved to.
-    async fn link_edge(&self, edge: &Edge, modules_dir: &Path) -> Result<()> {
-        let package_dir = self.target_dir(&edge.target)?;
-        self.link_dir(&package_dir, &modules_dir.join(&edge.name))
-            .await
+    async fn link_edge(&self, edge: &Edge, modules_dir: &Path, paths: &RealPaths) -> Result<()> {
+        let link = modules_dir.join(&edge.name);
+        match &edge.target {
+            EdgeTarget::Package(id) => self.link_package(id, &link, paths).await,
+            EdgeTarget::Importer(id) => link_dir(&self.importer(id)?.dir, &link, paths).await,
+        }
     }
 
     /// Hoists one package per name into `.craft/node_modules`: the root's own dependency when it
     /// has one, otherwise the highest version in the graph.
-    async fn hoist(&self) -> Result<()> {
+    async fn hoist(&self, paths: &RealPaths) -> Result<()> {
         let mut hoisted: BTreeMap<&str, &NodeId> = BTreeMap::new();
         let root_dependencies = self
             .graph
@@ -133,12 +144,12 @@ impl LinkerPipe {
         let installed = hoisted
             .into_iter()
             .filter(|(_, id)| self.graph.node(id).is_ok_and(|node| self.supports(node)));
-        let links: Vec<_> = installed
-            .map(|(name, id)| async move {
-                let package_dir = self.package_dir(id)?;
-                self.link_dir(&package_dir, &hoist_dir.join(name)).await
-            })
-            .collect();
+        let links: Vec<_> =
+            installed
+                .map(|(name, id)| async move {
+                    self.link_package(id, &hoist_dir.join(name), paths).await
+                })
+                .collect();
         run_all(links).await
     }
 
@@ -151,20 +162,12 @@ impl LinkerPipe {
         let mut owners: HashMap<String, &str> = HashMap::new();
 
         for edge in edges {
-            let Some(id) = edge.target.package() else {
-                continue;
-            };
-            let target = self.graph.node(id)?;
-            if !self.supports(target) {
-                continue;
-            }
-            let artifact = &target.artifact;
-            let Some(manifest) = &artifact.package else {
+            let Some((package_name, manifest)) = self.bin_owner(edge)? else {
                 continue;
             };
             let package_dir = node_modules.join(&edge.name);
 
-            for (bin_name, bin_path) in package_bins(&artifact.name, manifest, &package_dir) {
+            for (bin_name, bin_path) in package_bins(package_name, manifest, &package_dir) {
                 if let Some(owner) = owners.get(&bin_name) {
                     self.context.reporter.warn(format!(
                         "bin {bin_name} of {} conflicts with {owner}; keeping {owner}'s",
@@ -180,6 +183,26 @@ impl LinkerPipe {
             }
         }
         Ok(())
+    }
+
+    /// The name and manifest that decide the bins of what `edge` resolved to; `None` when it isn't
+    /// installed here or has no manifest.
+    fn bin_owner<'a>(&'a self, edge: &'a Edge) -> Result<Option<(&'a str, &'a PackageJson)>> {
+        let id = match &edge.target {
+            EdgeTarget::Package(id) => id,
+            EdgeTarget::Importer(id) => {
+                let manifest = &self.importer(id)?.manifest;
+                let name = manifest.name.as_deref().unwrap_or(&edge.name);
+                return Ok(Some((name, manifest)));
+            }
+        };
+        let node = self.graph.node(id)?;
+        if !self.supports(node) {
+            return Ok(None);
+        }
+        let artifact = &node.artifact;
+        let manifest = artifact.package.as_ref();
+        Ok(manifest.map(|manifest| (artifact.name.as_str(), manifest)))
     }
 
     fn supports(&self, node: &ResolvedNode) -> bool {
@@ -206,21 +229,11 @@ impl LinkerPipe {
         .into())
     }
 
-    fn target_dir(&self, target: &EdgeTarget) -> Result<PathBuf> {
-        match target {
-            EdgeTarget::Package(id) => self.package_dir(id),
-            EdgeTarget::Importer(id) => {
-                let importer = self.graph.importers.get(id).with_context(|| {
-                    format!("workspace package {id} is missing from the resolution graph")
-                })?;
-                Ok(importer.dir.clone())
-            }
-        }
-    }
-
-    fn package_dir(&self, id: &NodeId) -> Result<PathBuf> {
-        let node = self.graph.node(id)?;
-        Ok(self.store.package_dir(id, &node.artifact))
+    fn importer(&self, id: &str) -> Result<&GraphImporter> {
+        self.graph
+            .importers
+            .get(id)
+            .with_context(|| format!("workspace package {id} is missing from the resolution graph"))
     }
 
     fn version_of(&self, id: &NodeId) -> Option<Version> {
@@ -228,27 +241,75 @@ impl LinkerPipe {
         Version::parse(&artifact.version).ok()
     }
 
-    /// Links into the root's `node_modules` are relative, so the project can be moved; links to
-    /// `link:` targets elsewhere stay absolute.
-    async fn link_dir(&self, target: &Path, link: &Path) -> Result<()> {
-        let is_inside_node_modules = target.starts_with(self.context.root_node_modules());
-        let link_target = if is_inside_node_modules {
-            fsutil::relative_target(link, target)
-        } else {
-            target.to_path_buf()
+    /// Links to a package's virtual store entry, or to a `link:` target, always absolutely.
+    async fn link_package(&self, id: &NodeId, link: &Path, paths: &RealPaths) -> Result<()> {
+        let node = self.graph.node(id)?;
+        if let ArtifactSource::Link { path } = &node.artifact.source {
+            fsutil::force_symlink_dir(path, link).await?;
+            debug::info!("Linked {:?} -> {:?}", link, path);
+            return Ok(());
+        }
+        link_dir(&self.store.package_dir(id, &node.artifact), link, paths).await
+    }
+
+    /// Makes deleting the user's own folders an error: the importers, and what `file:` and `link:`
+    /// dependencies point at.
+    fn protect_sources(&self) {
+        for (id, importer) in &self.graph.importers {
+            protect_importer(id, &importer.dir);
+        }
+        for node in self.graph.nodes.values() {
+            match &node.artifact.source {
+                ArtifactSource::Directory { path } | ArtifactSource::Link { path } => {
+                    fsutil::protect(path, Protection::Contents);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Makes sure every package has a `node_modules` of its own: when one is a symlink to another's,
+    /// each install would prune what the other needs. The root's may be a symlink elsewhere, but
+    /// not to source folders.
+    async fn prepare_node_modules(&self) -> Result<()> {
+        let root_node_modules = &self.context.root_node_modules();
+        let members = self
+            .graph
+            .importers
+            .iter()
+            .filter(|(id, _)| *id != ROOT_IMPORTER)
+            .map(|(_, importer)| importer.dir.join("node_modules"));
+        let mut members_real = HashSet::new();
+        for node_modules in members {
+            if node_modules.is_symlink() {
+                fsutil::remove_entry(&node_modules).await?;
+            } else if let Ok(real) = tokio::fs::canonicalize(&node_modules).await {
+                members_real.insert(real);
+            }
+        }
+
+        if !root_node_modules.is_symlink() {
+            return Ok(());
+        }
+        let Ok(real) = tokio::fs::canonicalize(root_node_modules).await else {
+            return Ok(());
         };
-        fsutil::force_symlink_dir(&link_target, link).await?;
-        debug::info!("Linked {:?} -> {:?}", link, link_target);
-        Ok(())
+        if members_real.contains(&real) {
+            fsutil::remove_entry(root_node_modules).await?;
+            return Ok(());
+        }
+        fsutil::check_removable(&real).context("node_modules is a symlink to a source folder")
     }
 }
 
 impl Pipeline<()> for LinkerPipe {
     async fn run(&self) -> Result<()> {
+        self.protect_sources();
+        self.prepare_node_modules().await?;
         let root_node_modules = &self.context.root_node_modules();
         let is_store_fresh = !root_node_modules.exists();
         let mut previously_linked = Vec::new();
-        for importer in self.graph.importers.values() {
+        for (id, importer) in &self.graph.importers {
             let node_modules = importer.dir.join("node_modules");
             if node_modules.exists() {
                 let names = importer.dependencies.iter().map(|edge| edge.name.clone());
@@ -257,16 +318,28 @@ impl Pipeline<()> for LinkerPipe {
                     node_modules: node_modules.clone(),
                 });
             }
-            fsutil::ensure_dir(&node_modules).await?;
+            let needs_node_modules = id == ROOT_IMPORTER || !importer.dependencies.is_empty();
+            if needs_node_modules {
+                fsutil::ensure_dir(&node_modules).await?;
+            }
         }
+        fsutil::ensure_real_dir(&root_node_modules.join(VIRTUAL_STORE_DIR)).await?;
+        let importers = self.graph.importers.values();
+        let importer_dirs: Vec<&Path> = importers.map(|importer| importer.dir.as_path()).collect();
+        let paths = &RealPaths::read(&self.context.root, root_node_modules, &importer_dirs).await?;
         self.context
             .reporter
             .status(format!("Linking {} packages", self.graph.nodes.len()));
         let nodes = &self.graph.nodes;
         let mut direct_dependencies = Vec::new();
-        for importer in self.graph.importers.values() {
+        for (id, importer) in &self.graph.importers {
+            let dependent = if id == ROOT_IMPORTER {
+                "the project"
+            } else {
+                id
+            };
             for edge in &importer.dependencies {
-                if self.is_installable(edge, "the project")? {
+                if self.is_installable(edge, dependent)? {
                     direct_dependencies.push((edge, importer.dir.join("node_modules")));
                 }
             }
@@ -278,15 +351,15 @@ impl Pipeline<()> for LinkerPipe {
             .collect();
         let dependency_links: Vec<_> = nodes
             .iter()
-            .map(|(id, node)| self.link_dependencies(id, node))
+            .map(|(id, node)| self.link_dependencies(id, node, paths))
             .collect();
         let direct_links: Vec<_> = direct_dependencies
             .iter()
-            .map(|(edge, node_modules)| self.link_edge(edge, node_modules))
+            .map(|(edge, node_modules)| self.link_edge(edge, node_modules, paths))
             .collect();
         let links = async {
             run_all(dependency_links).await?;
-            self.hoist().await?;
+            self.hoist(paths).await?;
             run_all(direct_links).await
         };
         // Imports are cloned one at a time by the filesystem, so links are made meanwhile.
@@ -315,6 +388,24 @@ impl Pipeline<()> for LinkerPipe {
     }
 }
 
+/// Protects a workspace package's folder. In the root's, only the packages in it need protecting
+/// from what is done through `node_modules`, which may be a symlink to another folder of the root.
+pub fn protect_importer(id: &str, dir: &Path) {
+    let protection = if id == ROOT_IMPORTER {
+        Protection::Folder
+    } else {
+        Protection::Contents
+    };
+    fsutil::protect(dir, protection);
+}
+
+async fn link_dir(target: &Path, link: &Path, paths: &RealPaths) -> Result<()> {
+    let text = paths.link_text(target, link);
+    fsutil::force_symlink_dir(&text, link).await?;
+    debug::info!("Linked {:?} -> {:?}", link, text);
+    Ok(())
+}
+
 async fn run_all(tasks: Vec<impl Future<Output = Result<()>>>) -> Result<()> {
     let results: Vec<Result<()>> = stream::iter(tasks)
         .buffer_unordered(LINK_CONCURRENCY)
@@ -326,9 +417,10 @@ async fn run_all(tasks: Vec<impl Future<Output = Result<()>>>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resolver::{DependencyKind, GraphImporter, ResolvedArtifact};
+    use resolver::ResolvedArtifact;
     use std::fs::File;
     use std::io::Write;
+    use std::path::PathBuf;
     use tempfile::tempdir;
     use tokio::fs;
 

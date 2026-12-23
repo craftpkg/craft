@@ -2,8 +2,10 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use package::PackageJson;
 use tokio::fs;
 
+use super::bins::package_bins;
 use super::virtual_store::{HOIST_DIR, INSTALLED_STATE, VIRTUAL_STORE_DIR};
 
 /// What an importer's `node_modules` keeps at its top level.
@@ -12,23 +14,27 @@ pub(crate) struct KeptLinks {
     pub names: HashSet<String>,
 }
 
-/// Removes what the project no longer uses from `node_modules`: every virtual store entry no
-/// top-level link reaches, and links left dangling by that.
-pub async fn prune_node_modules(node_modules: &Path) -> io::Result<()> {
-    let virtual_store = node_modules.join(VIRTUAL_STORE_DIR);
-    let reachable = reachable_entries(node_modules, &virtual_store).await?;
-    remove_unused(&virtual_store, &[node_modules], &reachable).await
+/// Removes what no importer uses any more: every entry of the root's virtual store that no
+/// top-level link of the `importers`, given by their `node_modules`, reaches, and links left
+/// dangling by that.
+pub async fn prune_node_modules(root_node_modules: &Path, importers: &[PathBuf]) -> io::Result<()> {
+    let virtual_store = root_node_modules.join(VIRTUAL_STORE_DIR);
+    let importers: Vec<&Path> = importers.iter().map(PathBuf::as_path).collect();
+    let reachable = reachable_entries(&importers, &virtual_store).await?;
+    remove_unused(&virtual_store, &importers, &reachable).await
 }
 
 /// Removes what is left over beyond a graph just linked: each importer's top-level links to
 /// packages outside its `names`, virtual store entries outside `entries`, and links left dangling
 /// by those removals. Only symlinks craft could have made are removed at the top level; dot entries
-/// such as `.cache` and real directories are left alone.
+/// such as `.cache` and real directories are left alone. A member's own virtual store, from when it
+/// was installed as a project of its own, goes too.
 pub(crate) async fn prune_to_graph(
     root_node_modules: &Path,
     importers: &[KeptLinks],
     entries: &HashSet<String>,
 ) -> io::Result<()> {
+    let real_root_node_modules = fs::canonicalize(root_node_modules).await?;
     for importer in importers {
         for (name, path) in package_entries(&importer.node_modules).await? {
             let is_kept = importer.names.contains(&name);
@@ -36,6 +42,11 @@ pub(crate) async fn prune_to_graph(
                 debug::info!("Pruning {}", name);
                 fsutil::remove_entry(&path).await?;
             }
+        }
+        let real_node_modules = fs::canonicalize(&importer.node_modules).await?;
+        let has_own_store = real_node_modules != real_root_node_modules;
+        if has_own_store {
+            fsutil::remove_entry(&importer.node_modules.join(VIRTUAL_STORE_DIR)).await?;
         }
     }
     let virtual_store = root_node_modules.join(VIRTUAL_STORE_DIR);
@@ -53,18 +64,16 @@ async fn remove_unused(
     importers: &[&Path],
     kept: &HashSet<String>,
 ) -> io::Result<()> {
-    let mut entries = match fs::read_dir(virtual_store).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    while let Some(entry) = entries.next_entry().await? {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    // Craft makes the store a real directory, so whatever a symlink leads to isn't its own.
+    if virtual_store.is_symlink() {
+        return Ok(());
+    }
+    for (name, path) in dir_entries(virtual_store).await? {
         let is_craft_file = name == HOIST_DIR || name == INSTALLED_STATE;
         let is_unused = !is_craft_file && !kept.contains(&name);
         if is_unused {
             debug::info!("Pruning {}", name);
-            fsutil::remove_entry(&entry.path()).await?;
+            fsutil::remove_entry(&path).await?;
         }
     }
 
@@ -72,23 +81,28 @@ async fn remove_unused(
     remove_dangling_links(&hoist_dir).await?;
     remove_empty_scopes(&hoist_dir).await?;
     for node_modules in importers {
-        remove_dangling_bins(&node_modules.join(".bin")).await?;
+        remove_dangling_bins(node_modules, virtual_store).await?;
         remove_dangling_links(node_modules).await?;
         remove_empty_scopes(node_modules).await?;
     }
     Ok(())
 }
 
-/// Virtual store entries reachable from the top-level links, following each entry's own
-/// dependency links.
+/// Virtual store entries reachable from the importers' top-level links, following each entry's
+/// own dependency links.
 async fn reachable_entries(
-    node_modules: &Path,
+    importers: &[&Path],
     virtual_store: &Path,
 ) -> io::Result<HashSet<String>> {
     let mut reachable = HashSet::new();
+    let Ok(real_store) = &fs::canonicalize(virtual_store).await else {
+        return Ok(reachable);
+    };
     let mut pending: Vec<String> = Vec::new();
-    for (_, path) in package_entries(node_modules).await? {
-        pending.extend(store_entry_of(&path, virtual_store).await);
+    for node_modules in importers {
+        for (_, path) in package_entries(node_modules).await? {
+            pending.extend(store_entry_of(&path, real_store).await);
+        }
     }
 
     while let Some(entry) = pending.pop() {
@@ -97,16 +111,17 @@ async fn reachable_entries(
         }
         let modules_dir = virtual_store.join(&entry).join("node_modules");
         for (_, path) in package_entries(&modules_dir).await? {
-            pending.extend(store_entry_of(&path, virtual_store).await);
+            pending.extend(store_entry_of(&path, real_store).await);
         }
     }
     Ok(reachable)
 }
 
-/// The virtual store entry a symlink points into, if any.
-async fn store_entry_of(link: &Path, virtual_store: &Path) -> Option<String> {
-    let resolved = fsutil::read_link_resolved(link).await.ok()?;
-    let inside = resolved.strip_prefix(virtual_store).ok()?;
+/// The virtual store entry a symlink points into, if any. `real_store` is the store's canonical
+/// path.
+async fn store_entry_of(link: &Path, real_store: &Path) -> Option<String> {
+    let resolved = fs::canonicalize(link).await.ok()?;
+    let inside = resolved.strip_prefix(real_store).ok()?;
     let entry = inside.components().next()?.as_os_str().to_string_lossy();
     let is_hoist_dir = entry == HOIST_DIR;
     (!is_hoist_dir).then(|| entry.into_owned())
@@ -144,17 +159,62 @@ async fn remove_dangling_links(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-async fn remove_dangling_bins(bin_dir: &Path) -> io::Result<()> {
-    for name in fsutil::bin_names(bin_dir).await? {
-        let link = bin_dir.join(name);
-        let is_dangling = fsutil::bin_target(&link)
-            .await
-            .is_none_or(|target| !target.exists());
-        if is_dangling {
+/// Removes bins whose file no longer exists, except those that packages linked in place, such as
+/// workspace packages, still declare: they may just not be built yet.
+async fn remove_dangling_bins(node_modules: &Path, virtual_store: &Path) -> io::Result<()> {
+    let bin_dir = node_modules.join(".bin");
+    if bin_dir.is_symlink() {
+        return Ok(());
+    }
+    for name in fsutil::bin_names(&bin_dir).await? {
+        let link = bin_dir.join(&name);
+        let is_kept = match fsutil::bin_target(&link).await {
+            Some(target) => {
+                target.exists() || is_unbuilt(&name, &target, node_modules, virtual_store).await
+            }
+            None => false,
+        };
+        if !is_kept {
             fsutil::remove_bin(&link).await?;
         }
     }
     Ok(())
+}
+
+/// Whether the package `bin_target` is in, as linked in `node_modules`, is outside the virtual store
+/// and declares that bin.
+async fn is_unbuilt(
+    bin_name: &str,
+    bin_target: &Path,
+    node_modules: &Path,
+    virtual_store: &Path,
+) -> bool {
+    let Ok(inside) = bin_target.strip_prefix(node_modules) else {
+        return false;
+    };
+    let is_scoped = inside.to_string_lossy().starts_with('@');
+    let name_length = if is_scoped { 2 } else { 1 };
+    let package_name: PathBuf = inside.components().take(name_length).collect();
+    let Ok(package_dir) = fs::canonicalize(node_modules.join(&package_name)).await else {
+        return false;
+    };
+    let is_in_store = fs::canonicalize(virtual_store)
+        .await
+        .is_ok_and(|store| package_dir.starts_with(store));
+    if is_in_store {
+        return false;
+    }
+
+    let Ok(manifest) = PackageJson::from_file(&package_dir.join("package.json")).await else {
+        return false;
+    };
+    let linked_name = package_name.to_string_lossy();
+    let name = manifest.name.as_deref().unwrap_or(&linked_name);
+    let declared = package_bins(name, &manifest, &package_dir);
+    let bin_file = bin_target
+        .strip_prefix(node_modules.join(&package_name))
+        .ok();
+    declared.get(bin_name).map(PathBuf::as_path) == bin_file && bin_file.is_some()
 }
 
 async fn remove_empty_scopes(dir: &Path) -> io::Result<()> {
@@ -217,7 +277,9 @@ mod tests {
         let node_modules = dir.path().join("node_modules");
         layout(&node_modules);
 
-        prune_node_modules(&node_modules).await.unwrap();
+        prune_node_modules(&node_modules, std::slice::from_ref(&node_modules))
+            .await
+            .unwrap();
 
         let craft = node_modules.join(".craft");
         assert!(craft.join("a@1.0.0").exists());
@@ -225,6 +287,29 @@ mod tests {
         assert!(!craft.join("c@1.0.0").exists());
         assert!(std::fs::symlink_metadata(craft.join("node_modules/c")).is_err());
         assert!(node_modules.join(".cache/tool").exists());
+    }
+
+    #[tokio::test]
+    async fn test_keeps_what_any_importer_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("node_modules");
+        layout(&root);
+        let member = dir.path().join("packages/ui/node_modules");
+        std::fs::create_dir_all(&member).unwrap();
+        symlink(
+            "../../../node_modules/.craft/c@1.0.0/node_modules/c",
+            member.join("c"),
+        )
+        .unwrap();
+        std::fs::remove_file(root.join("a")).unwrap();
+
+        prune_node_modules(&root, &[root.clone(), member.clone()])
+            .await
+            .unwrap();
+
+        assert!(member.join("c").exists());
+        assert!(!root.join(".craft/a@1.0.0").exists());
+        assert!(!root.join(".craft/b@1.0.0").exists());
     }
 
     #[tokio::test]

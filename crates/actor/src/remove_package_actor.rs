@@ -2,9 +2,10 @@ use std::path::Path;
 
 use contract::{Actor, Context, Result};
 use lockfile::{Lockfile, ROOT_IMPORTER};
-use package::{DependencySection, PackageJson, ProjectManifest, validate_name};
+use package::{DependencySection, PackageJson, ProjectManifest, Workspace, validate_name};
 use pipeline::prune_node_modules;
 
+use crate::active_workspace::protect_sources;
 use crate::lock_state::{InstallMode, mark_installed};
 use crate::scripts::script_policy;
 use crate::summary::report_changes;
@@ -29,6 +30,10 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
             validate_name(name)?;
         }
         let node_modules = self.context.project_node_modules();
+        let has_package_json = self.context.root.join("package.json").exists();
+        if has_package_json {
+            protect_sources(&Workspace::discover(&self.context.root)?);
+        }
 
         for package_name in &self.payload.packages {
             for bin_name in remove_bins(&node_modules, package_name).await? {
@@ -36,13 +41,14 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
             }
 
             let package_path = node_modules.join(package_name);
+            make_scope_real(&node_modules, package_name).await?;
             if fsutil::remove_entry(&package_path).await? {
                 debug::info!("Removed {} from node_modules", package_name);
             } else {
                 debug::warning!("Package {} not found in node_modules", package_name);
             }
         }
-        prune_node_modules(&node_modules).await?;
+        prune_node_modules(&node_modules, std::slice::from_ref(&node_modules)).await?;
 
         let package_json_path = self.context.project_package_json();
         if !package_json_path.exists() {
@@ -99,10 +105,26 @@ impl RemovePackageActor {
     }
 }
 
+/// Replaces the package's `@scope` directory when it is a symlink, whose target isn't craft's to
+/// delete from.
+async fn make_scope_real(node_modules: &Path, package_name: &str) -> Result<()> {
+    let Some((scope, _)) = package_name.split_once('/') else {
+        return Ok(());
+    };
+    let scope_dir = node_modules.join(scope);
+    if scope_dir.is_symlink() {
+        fsutil::ensure_real_dir(&scope_dir).await?;
+    }
+    Ok(())
+}
+
 /// Removes the `.bin` entries that run something inside the package, returning their names.
 async fn remove_bins(node_modules: &Path, package_name: &str) -> Result<Vec<String>> {
     let bin_dir = node_modules.join(".bin");
     let package_dir = node_modules.join(package_name);
+    if bin_dir.is_symlink() {
+        return Ok(Vec::new());
+    }
 
     let mut removed = Vec::new();
     for name in fsutil::bin_names(&bin_dir).await? {

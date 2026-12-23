@@ -1,3 +1,4 @@
+mod active_workspace;
 mod add_package_actor;
 mod clean_cache_actor;
 mod dlx_actor;

@@ -102,9 +102,9 @@ pub(crate) async fn resolve_remote_tarball(
     .await
 }
 
-/// A git dependency, pinned to `locked_commit` or else to the commit its committish names. Hosted repositories are
-/// downloaded as the host's tarball of that commit; others, or hosted ones the tarball can't be
-/// fetched for (private repositories), are checked out with git.
+/// A git dependency, pinned to `locked_commit` or else to the commit its committish names. Hosted
+/// repositories are downloaded as the host's tarball of that commit; others, or hosted ones the
+/// tarball can't be fetched for (private repositories), are checked out with git.
 pub(crate) async fn resolve_git(
     context: &Context,
     network: &Network,
@@ -148,7 +148,7 @@ pub(crate) async fn resolve_git(
 
 /// Where a `file:` or `link:` path points: relative paths are taken from `base_dir`, `~/` from
 /// the user's home directory.
-pub(crate) fn resolve_path(base_dir: &Path, path: &str) -> PathBuf {
+pub fn resolve_path(base_dir: &Path, path: &str) -> PathBuf {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     let joined = match (path.strip_prefix("~/"), home) {
         (Some(relative), Some(home)) => PathBuf::from(home).join(relative),

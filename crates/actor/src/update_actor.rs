@@ -2,17 +2,14 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use contract::{Actor, Context, Pipeline, Result};
-use lockfile::{Lockfile, ROOT_IMPORTER};
-use package::{
-    DependencySpec, InstallPackage, PackageJson, ProjectManifest, VersionRequirement, validate_name,
-};
+use lockfile::Lockfile;
+use package::{DependencySpec, InstallPackage, ProjectManifest, VersionRequirement, validate_name};
 use pipeline::{InstallPipe, LinkerPipe};
 use resolver::{ArtifactSource, Edge, ResolvedArtifact};
 
-use crate::install_actor::{
-    manifest_packages, manifest_specifiers, project_importer, project_specifiers,
-};
-use crate::lock_state::{InstallMode, lock_use, save_lockfile};
+use crate::active_workspace::ActiveWorkspace;
+use crate::install_actor::manifest_packages;
+use crate::lock_state::{InstallMode, save_lockfile};
 use crate::outdated_actor::with_requirement;
 use crate::scripts::{run_install_scripts, script_policy};
 use crate::summary::{report_changes, report_installed};
@@ -43,10 +40,10 @@ impl Actor<UpdatePayload> for UpdateActor {
             validate_name(name)?;
         }
         let package_json_path = self.context.project_package_json();
-        let package_json = PackageJson::from_file(&package_json_path).await?;
+        let active = ActiveWorkspace::load(&self.context)?;
         let mut manifest = ProjectManifest::open(&package_json_path).await?;
         let lockfile = Lockfile::load(&self.context.root).await?;
-        let declared = manifest_packages(&package_json);
+        let declared = manifest_packages(active.target_manifest()?);
 
         let unknown: Vec<&String> = self
             .payload
@@ -58,33 +55,39 @@ impl Actor<UpdatePayload> for UpdateActor {
             anyhow::bail!("{name} is not a dependency of this project");
         }
 
-        let packages: Vec<InstallPackage> = declared
-            .iter()
-            .cloned()
-            .map(|package| self.request(package, lockfile.as_ref()))
-            .collect();
+        let mut importers = active.requests(lockfile.as_ref(), false);
+        for importer in &mut importers {
+            if importer.id == active.target {
+                let packages = std::mem::take(&mut importer.packages);
+                importer.packages = packages
+                    .into_iter()
+                    .map(|package| self.request(package))
+                    .collect();
+            }
+        }
         let updates_everything = self.payload.packages.is_empty();
         let refreshed = lockfile
             .as_ref()
             .filter(|_| updates_everything)
             .map_or_else(BTreeSet::new, |lockfile| {
-                lockfile.reachable_from(ROOT_IMPORTER)
+                lockfile.reachable_from(&active.target)
             });
-        let importers = vec![project_importer(&self.context, &package_json, packages)];
-        let graph = InstallPipe::new(&self.context, importers)
+        let graph = InstallPipe::new(&self.context, &active.workspace, importers)
             .with_lockfile(lockfile.as_ref(), &refreshed)
             .into_graph()
             .await?;
         LinkerPipe::new(&self.context, graph.clone()).run().await?;
-        let policy = script_policy(&package_json, false);
-        run_install_scripts(&self.context, graph.clone(), &package_json, &policy, false).await?;
+        let root_manifest = active.root_manifest()?;
+        let policy = script_policy(root_manifest, false);
+        run_install_scripts(&self.context, graph.clone(), root_manifest, &policy, false).await?;
 
-        let mut specifiers = manifest_specifiers(&package_json);
+        let mut specifiers = active.specifiers();
         if self.payload.latest {
             let dependencies: &[Edge] = graph
                 .importers
-                .get(ROOT_IMPORTER)
+                .get(&active.target)
                 .map_or(&[], |project| &project.dependencies);
+            let target_specifiers = specifiers.entry(active.target.clone()).or_default();
             for package in declared
                 .iter()
                 .filter(|package| self.is_target(&package.name))
@@ -104,7 +107,7 @@ impl Actor<UpdatePayload> for UpdateActor {
                     continue;
                 };
                 manifest.set_dependency(package.section(), &package.name, &spec);
-                specifiers.insert(package.name.clone(), spec);
+                target_specifiers.insert(package.name.clone(), spec);
             }
             manifest.save().await?;
         }
@@ -113,13 +116,7 @@ impl Actor<UpdatePayload> for UpdateActor {
             policy: &policy,
             production: false,
         };
-        let installed_lockfile = save_lockfile(
-            &self.context,
-            &graph,
-            &project_specifiers(specifiers),
-            &mode,
-        )
-        .await?;
+        let installed_lockfile = save_lockfile(&self.context, &graph, &specifiers, &mode).await?;
         report_changes(&self.context, lockfile.as_ref(), &installed_lockfile);
         report_installed(&self.context, &graph, started);
         Ok(())
@@ -134,12 +131,9 @@ impl UpdateActor {
 
     /// Targets resolve without the lockfile (to `latest` with `--latest`); the rest keep their
     /// locked versions.
-    fn request(&self, package: InstallPackage, lockfile: Option<&Lockfile>) -> InstallPackage {
+    fn request(&self, package: InstallPackage) -> InstallPackage {
         if !self.is_target(&package.name) {
-            return InstallPackage {
-                lock_use: lock_use(lockfile, ROOT_IMPORTER, &package),
-                ..package
-            };
+            return package;
         }
         let is_registry_dependency =
             DependencySpec::parse(&package.name, package.version.as_deref())

@@ -264,13 +264,13 @@ fn depth_of<'g>(
     depth
 }
 
-/// Runs the project's own install lifecycle (`preinstall`, `install`, `postinstall`,
-/// `prepare`) with its output shown, as npm does after installing dependencies.
+/// Runs the install lifecycle (`preinstall`, `install`, `postinstall`, `prepare`) of the project,
+/// or of a workspace's root, with its output shown, as npm does after installing dependencies.
 pub async fn run_project_scripts(context: &Context, manifest: &package::PackageJson) -> Result<()> {
     let Some(scripts) = &manifest.scripts else {
         return Ok(());
     };
-    let manifest_path = context.project_package_json();
+    let manifest_path = context.root.join("package.json");
     let package = ScriptPackage {
         name: manifest.name.as_deref(),
         version: manifest.version.as_deref(),
@@ -283,7 +283,7 @@ pub async fn run_project_scripts(context: &Context, manifest: &package::PackageJ
         };
         let code = Process::shell(script)
             .lifecycle(event, script)
-            .script_env(&context.project, &context.invocation_dir, &package)?
+            .script_env(&context.root, &context.invocation_dir, &package)?
             .run()
             .await?;
         if code != 0 {

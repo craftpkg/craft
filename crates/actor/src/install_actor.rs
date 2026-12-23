@@ -1,13 +1,14 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use contract::{Actor, Context, LockfileError, Pipeline, Result};
-use lockfile::{Lockfile, ROOT_IMPORTER};
-use package::{InstallPackage, PackageJson};
-use pipeline::{ImporterRequest, InstallPipe, LinkerPipe, Specifiers};
+use lockfile::Lockfile;
+use package::{InstallPackage, PackageJson, Workspace};
+use pipeline::{InstallPipe, LinkerPipe};
 
+use crate::active_workspace::ActiveWorkspace;
 use crate::lock_state::{
-    InstallMode, is_up_to_date, lock_differences, lock_use, mark_installed, save_lockfile,
+    InstallMode, is_up_to_date, lock_differences, mark_installed, save_lockfile,
 };
 use crate::scripts::{run_install_scripts, script_policy};
 use crate::summary::{report_changes, report_installed};
@@ -34,46 +35,39 @@ impl Actor<InstallOptions> for InstallActor {
         Self { context, options }
     }
 
+    /// Installs every package of the workspace, wherever in it craft was started.
     async fn run(&self) -> Result<()> {
         let started = Instant::now();
+        let active = ActiveWorkspace::load(&self.context)?;
         if self.options.clean {
-            fsutil::remove_entry(&self.context.project_node_modules()).await?;
+            fsutil::remove_entry(&self.context.root_node_modules()).await?;
         }
-        let package_json = PackageJson::from_file(&self.context.project_package_json()).await?;
+        let workspace = &active.workspace;
+        let root_manifest = active.root_manifest()?;
         let lockfile = Lockfile::load(&self.context.root).await?;
-        let policy = script_policy(&package_json, self.options.ignore_scripts);
+        let policy = script_policy(root_manifest, self.options.ignore_scripts);
         let mode = InstallMode {
             policy: &policy,
             production: self.options.production,
         };
         let is_frozen = self.options.frozen_lockfile || self.context.ci;
         if is_frozen {
-            ensure_lockfile_matches(lockfile.as_ref(), &package_json)?;
+            ensure_lockfile_matches(lockfile.as_ref(), workspace)?;
         }
-        if is_up_to_date(&self.context, lockfile.as_ref(), &package_json, &mode).await {
+        if is_up_to_date(&self.context, lockfile.as_ref(), workspace, &mode).await {
             self.context.reporter.line("Already up to date");
             return Ok(());
         }
 
-        let packages: Vec<InstallPackage> = manifest_packages(&package_json)
-            .into_iter()
-            .filter(|package| self.is_installed_in_this_mode(package))
-            .map(|package| InstallPackage {
-                lock_use: lock_use(lockfile.as_ref(), ROOT_IMPORTER, &package),
-                ..package
-            })
-            .collect();
-        debug::trace!("Installing packages from package.json: {packages:?}");
-
-        let importers = vec![project_importer(&self.context, &package_json, packages)];
-        let mut pipe = InstallPipe::new(&self.context, importers)
+        let importers = active.requests(lockfile.as_ref(), self.options.production);
+        let mut pipe = InstallPipe::new(&self.context, workspace, importers)
             .with_lockfile(lockfile.as_ref(), &BTreeSet::new());
         if is_frozen {
             pipe = pipe.frozen();
         }
         let graph = pipe.into_graph().await?;
         LinkerPipe::new(&self.context, graph.clone()).run().await?;
-        run_install_scripts(&self.context, graph.clone(), &package_json, &policy, true).await?;
+        run_install_scripts(&self.context, graph.clone(), root_manifest, &policy, true).await?;
 
         let keeps_lockfile = is_frozen || self.options.production;
         let installed_lockfile = match lockfile.as_ref().filter(|_| keeps_lockfile) {
@@ -81,10 +75,7 @@ impl Actor<InstallOptions> for InstallActor {
                 mark_installed(&self.context, lockfile, &mode).await?;
                 lockfile.clone()
             }
-            None => {
-                let specifiers = project_specifiers(manifest_specifiers(&package_json));
-                save_lockfile(&self.context, &graph, &specifiers, &mode).await?
-            }
+            None => save_lockfile(&self.context, &graph, &active.specifiers(), &mode).await?,
         };
         report_changes(&self.context, lockfile.as_ref(), &installed_lockfile);
         report_installed(&self.context, &graph, started);
@@ -92,49 +83,15 @@ impl Actor<InstallOptions> for InstallActor {
     }
 }
 
-impl InstallActor {
-    /// A production install leaves `devDependencies` out.
-    fn is_installed_in_this_mode(&self, package: &InstallPackage) -> bool {
-        let is_omitted = self.options.production && package.is_dev;
-        !is_omitted
-    }
-}
-
-/// A frozen install needs a lockfile that already records every dependency as package.json
+/// A frozen install needs a lockfile that already records every dependency as each package.json
 /// declares it.
-fn ensure_lockfile_matches(lockfile: Option<&Lockfile>, package_json: &PackageJson) -> Result<()> {
+fn ensure_lockfile_matches(lockfile: Option<&Lockfile>, workspace: &Workspace) -> Result<()> {
     let lockfile = lockfile.ok_or(LockfileError::Missing)?;
-    let differences = lock_differences(lockfile, package_json);
+    let differences = lock_differences(lockfile, workspace);
     if differences.is_empty() {
         return Ok(());
     }
     Err(LockfileError::OutOfDate { differences }.into())
-}
-
-/// The project as the only importer, asking for `packages`.
-pub(crate) fn project_importer(
-    context: &Context,
-    package_json: &PackageJson,
-    packages: Vec<InstallPackage>,
-) -> ImporterRequest {
-    ImporterRequest {
-        id: ROOT_IMPORTER.to_string(),
-        dir: context.project.clone(),
-        manifest: package_json.clone(),
-        packages,
-    }
-}
-
-pub(crate) fn project_specifiers(specifiers: HashMap<String, String>) -> Specifiers {
-    Specifiers::from([(ROOT_IMPORTER.to_string(), specifiers)])
-}
-
-/// Each declared dependency's spec as package.json lists it.
-pub(crate) fn manifest_specifiers(package_json: &PackageJson) -> HashMap<String, String> {
-    manifest_packages(package_json)
-        .into_iter()
-        .filter_map(|package| Some((package.name, package.version?)))
-        .collect()
 }
 
 /// Every dependency, dev dependency and optional dependency the manifest declares, sorted by

@@ -167,6 +167,7 @@ mod tests {
             ("@acme/ui", "^2.0.0", None),
             ("@acme/ui", "latest", None),
             ("web", "*", None),
+            ("bare", "*", None),
         ]);
     }
 
@@ -174,6 +175,7 @@ mod tests {
     fn test_other_specs_never_link() {
         assert_links(&[
             ("@acme/ui", "npm:other@1", None),
+            ("@acme/ui", "npm:@acme/ui@^1.0.0", None),
             ("@acme/ui", "file:../../packages/ui", None),
             ("@acme/ui", "link:../../packages/ui", None),
         ]);

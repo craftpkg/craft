@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
 use contract::{Context, Pipeline, Result};
 use futures::stream::{self, StreamExt};
 use lockfile::{Lockfile, ROOT_IMPORTER};
-use package::{DependencySpec, InstallPackage, PackageJson, is_invalid_name, validate_name};
+use package::{
+    DependencySpec, InstallPackage, PackageJson, Workspace, is_invalid_name, validate_name,
+};
 use resolver::{
     ArtifactSource, DependencyKind, Edge, EdgeTarget, GraphImporter, NodeId, PeerDependency,
     ResolutionGraph, ResolvedArtifact, ResolvedNode, Resolver,
@@ -32,6 +34,7 @@ pub struct ImporterRequest {
 }
 
 pub struct InstallPipe {
+    workspace: Workspace,
     importers: Vec<ImporterRequest>,
     context: Context,
     resolver: Resolver,
@@ -43,8 +46,10 @@ pub struct InstallPipe {
 }
 
 impl InstallPipe {
-    pub fn new(context: &Context, importers: Vec<ImporterRequest>) -> Self {
+    /// Installs for `importers`, whose ids are packages of `workspace`.
+    pub fn new(context: &Context, workspace: &Workspace, importers: Vec<ImporterRequest>) -> Self {
         Self {
+            workspace: workspace.clone(),
             importers,
             context: context.clone(),
             resolver: Resolver::new(context),
@@ -79,6 +84,84 @@ impl InstallPipe {
         let graph = self.run().await;
         std::mem::forget(self);
         graph
+    }
+
+    /// An importer's own dependency with the importer's id; `None` for an optional one that can't
+    /// be resolved.
+    async fn direct_edge(
+        &self,
+        importer: &ImporterRequest,
+        package: &InstallPackage,
+    ) -> Result<Option<(String, Edge)>> {
+        let is_root = importer.id == ROOT_IMPORTER;
+        let target = match self.resolve_direct(importer, package).await {
+            Ok(target) => target,
+            Err(error) if package.is_optional && !is_invalid_name(&error) => {
+                let dependent = if is_root {
+                    String::new()
+                } else {
+                    format!(" of {}", importer.id)
+                };
+                self.context.reporter.warn(format!(
+                    "skipping optional dependency {package}{dependent}: {error:#}"
+                ));
+                return Ok(None);
+            }
+            Err(error) if is_root => return Err(error),
+            Err(error) => {
+                return Err(error.context(format!("could not install {}", importer.id)));
+            }
+        };
+        let kind = if package.is_optional {
+            DependencyKind::Optional
+        } else if package.is_dev {
+            DependencyKind::Development
+        } else {
+            DependencyKind::Production
+        };
+        let edge = Edge {
+            name: package.name.clone(),
+            spec: package.version.clone(),
+            target,
+            kind,
+        };
+        Ok(Some((importer.id.clone(), edge)))
+    }
+
+    /// Resolves one of an importer's own dependencies: to another workspace package when the spec
+    /// links to it, otherwise through the resolver.
+    async fn resolve_direct(
+        &self,
+        importer: &ImporterRequest,
+        package: &InstallPackage,
+    ) -> Result<EdgeTarget> {
+        if let Some(dir) = self.local_target(importer, package)? {
+            return Ok(EdgeTarget::Importer(dir));
+        }
+        let package = if is_relative_location(package) {
+            &package.clone().with_base_dir(importer.dir.clone())
+        } else {
+            package
+        };
+        let node_id = self.resolve_package(package, &[]).await?;
+        Ok(EdgeTarget::Package(node_id))
+    }
+
+    fn local_target(
+        &self,
+        importer: &ImporterRequest,
+        package: &InstallPackage,
+    ) -> Result<Option<String>> {
+        let Some(spec) = &package.version else {
+            return Ok(None);
+        };
+        let from = self
+            .workspace
+            .packages
+            .get(&importer.id)
+            .with_context(|| format!("{} is not a package in this workspace", importer.id))?;
+        let target = self.workspace.local_target(from, &package.name, spec)?;
+        Ok(target.map(|target| target.dir.clone()))
     }
 
     // async_recursion marks the boxed future it returns `#[must_use]` a second time.
@@ -311,16 +394,6 @@ impl Pipeline<ResolutionGraph> for InstallPipe {
             validate_names(importer)?;
         }
 
-        // Clone packages to avoid lifetime issues with async closures
-        let requests: Vec<(String, InstallPackage)> = self
-            .importers
-            .iter()
-            .flat_map(|importer| {
-                let packages = importer.packages.iter().cloned();
-                packages.map(|package| (importer.id.clone(), package))
-            })
-            .collect();
-
         // Calculate concurrency limit: CPU cores * 2, with a minimum of 2
         let concurrency = std::thread::available_parallelism()
             .map(|n| n.get() * 2)
@@ -332,37 +405,19 @@ impl Pipeline<ResolutionGraph> for InstallPipe {
             concurrency
         );
 
-        let results: Vec<Result<Option<(String, Edge)>>> = stream::iter(requests)
-            .map(|(importer_id, package)| async move {
-                let target = match self.resolve_package(&package, &[]).await {
-                    Ok(target) => target,
-                    Err(error) if is_invalid_name(&error) => return Err(error),
-                    Err(error) if package.is_optional => {
-                        self.context
-                            .reporter
-                            .warn(format!("skipping optional dependency {package}: {error:#}"));
-                        return Ok(None);
-                    }
-                    Err(error) => return Err(error),
-                };
-                let kind = if package.is_optional {
-                    DependencyKind::Optional
-                } else if package.is_dev {
-                    DependencyKind::Development
-                } else {
-                    DependencyKind::Production
-                };
-                let edge = Edge {
-                    name: package.name,
-                    spec: package.version,
-                    target: EdgeTarget::Package(target),
-                    kind,
-                };
-                Ok(Some((importer_id, edge)))
+        let requests: Vec<_> = self
+            .importers
+            .iter()
+            .flat_map(|importer| {
+                importer
+                    .packages
+                    .iter()
+                    .map(move |package| (importer, package))
             })
-            .buffered(concurrency)
-            .collect()
-            .await;
+            .map(|(importer, package)| self.direct_edge(importer, package))
+            .collect();
+        let results: Vec<Result<Option<(String, Edge)>>> =
+            stream::iter(requests).buffered(concurrency).collect().await;
 
         let edges = all_resolved(results)?;
         let nodes = self.nodes.lock().await.clone();
@@ -437,6 +492,17 @@ fn dependency_base_dir(artifact: &ResolvedArtifact, context: &Context) -> PathBu
     match &artifact.source {
         ArtifactSource::Directory { path } | ArtifactSource::Link { path } => path.clone(),
         _ => artifact.package_dir(context),
+    }
+}
+
+/// Whether the spec is a `file:` or `link:` path that depends on which package.json lists it.
+fn is_relative_location(package: &InstallPackage) -> bool {
+    match DependencySpec::parse(&package.name, package.version.as_deref()) {
+        Ok(DependencySpec::File { path, .. } | DependencySpec::Link { path, .. }) => {
+            let is_in_home = path.starts_with("~/");
+            !is_in_home && Path::new(&path).is_relative()
+        }
+        _ => false,
     }
 }
 

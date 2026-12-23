@@ -1,14 +1,12 @@
 use anyhow::Context as _;
 use contract::{Actor, Context, Pipeline};
-use lockfile::{Lockfile, ROOT_IMPORTER};
-use package::{DependencySection, DependencySpec, InstallPackage, PackageJson, ProjectManifest};
+use lockfile::Lockfile;
+use package::{DependencySection, DependencySpec, InstallPackage, ProjectManifest};
 use pipeline::{InstallPipe, LinkerPipe};
 use resolver::{ArtifactSource, Edge, ResolvedArtifact};
 
-use crate::install_actor::{
-    manifest_packages, manifest_specifiers, project_importer, project_specifiers,
-};
-use crate::lock_state::{InstallMode, lock_use, save_lockfile};
+use crate::active_workspace::ActiveWorkspace;
+use crate::lock_state::{InstallMode, save_lockfile};
 use crate::scripts::{run_install_scripts, script_policy};
 use crate::summary::{report_changes, report_installed};
 use std::collections::BTreeSet;
@@ -47,7 +45,7 @@ impl Actor<AddActorPayload> for AddPackageActor {
         let started = Instant::now();
         let package_json_path = self.context.project_package_json();
         let mut manifest = ProjectManifest::open(&package_json_path).await?;
-        let package_json = PackageJson::from_file(&package_json_path).await?;
+        let active = ActiveWorkspace::load(&self.context)?;
 
         let lockfile = Lockfile::load(&self.context.root).await?;
         let added: Vec<InstallPackage> = self
@@ -59,24 +57,22 @@ impl Actor<AddActorPayload> for AddPackageActor {
         for package in &added {
             package.validate_name("the command line")?;
         }
-        let existing: Vec<InstallPackage> = manifest_packages(&package_json)
-            .into_iter()
-            .filter(|package| !added.iter().any(|added| added.name == package.name))
-            .map(|package| InstallPackage {
-                lock_use: lock_use(lockfile.as_ref(), ROOT_IMPORTER, &package),
-                ..package
-            })
-            .collect();
-
-        let packages = [existing, added.clone()].concat();
-        let importers = vec![project_importer(&self.context, &package_json, packages)];
-        let mut graph = InstallPipe::new(&self.context, importers)
+        let mut importers = active.requests(lockfile.as_ref(), false);
+        for importer in &mut importers {
+            if importer.id == active.target {
+                importer
+                    .packages
+                    .retain(|package| !added.iter().any(|added| added.name == package.name));
+                importer.packages.extend(added.iter().cloned());
+            }
+        }
+        let mut graph = InstallPipe::new(&self.context, &active.workspace, importers)
             .with_lockfile(lockfile.as_ref(), &BTreeSet::new())
             .into_graph()
             .await?;
         let project = graph
             .importers
-            .get_mut(ROOT_IMPORTER)
+            .get_mut(&active.target)
             .context("the project is missing from the resolution graph")?;
         let added_edges: Vec<Edge> = added
             .iter()
@@ -88,10 +84,12 @@ impl Actor<AddActorPayload> for AddPackageActor {
         });
         project.dependencies.extend(added_edges.iter().cloned());
         LinkerPipe::new(&self.context, graph.clone()).run().await?;
-        let policy = script_policy(&package_json, self.payload.ignore_scripts);
-        run_install_scripts(&self.context, graph.clone(), &package_json, &policy, false).await?;
+        let root_manifest = active.root_manifest()?;
+        let policy = script_policy(root_manifest, self.payload.ignore_scripts);
+        run_install_scripts(&self.context, graph.clone(), root_manifest, &policy, false).await?;
 
-        let mut specifiers = manifest_specifiers(&package_json);
+        let mut specifiers = active.specifiers();
+        let target_specifiers = specifiers.entry(active.target.clone()).or_default();
         for edge in &added_edges {
             let Some(node_id) = edge.target.package() else {
                 continue;
@@ -103,7 +101,7 @@ impl Actor<AddActorPayload> for AddPackageActor {
             if self.payload.is_peer {
                 manifest.set_dependency(DependencySection::PeerDependencies, &edge.name, &spec);
             }
-            specifiers.insert(edge.name.clone(), spec);
+            target_specifiers.insert(edge.name.clone(), spec);
         }
 
         manifest.save().await?;
@@ -112,13 +110,7 @@ impl Actor<AddActorPayload> for AddPackageActor {
             policy: &policy,
             production: false,
         };
-        let installed_lockfile = save_lockfile(
-            &self.context,
-            &graph,
-            &project_specifiers(specifiers),
-            &mode,
-        )
-        .await?;
+        let installed_lockfile = save_lockfile(&self.context, &graph, &specifiers, &mode).await?;
         report_changes(&self.context, lockfile.as_ref(), &installed_lockfile);
         report_installed(&self.context, &graph, started);
         Ok(())
