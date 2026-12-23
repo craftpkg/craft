@@ -17,19 +17,23 @@ impl Process {
     /// `dir` upwards in front of `PATH`, `INIT_CWD`, `npm_config_user_agent` and the package's
     /// `npm_package_*` variables.
     pub fn script_env(self, dir: &Path, init_cwd: &Path, package: &ScriptPackage) -> Result<Self> {
-        let mut process = self
+        let process = self
             .current_dir(dir)
             .env("PATH", script_path(dir)?)
             .env("INIT_CWD", init_cwd)
             .env("npm_config_user_agent", user_agent())
-            .env("npm_package_json", package.manifest_path);
-        if let Some(name) = package.name {
-            process = process.env("npm_package_name", name);
-        }
-        if let Some(version) = package.version {
-            process = process.env("npm_package_version", version);
-        }
+            .env("npm_package_json", package.manifest_path)
+            .env_or_remove("npm_package_name", package.name)
+            .env_or_remove("npm_package_version", package.version);
         Ok(process)
+    }
+
+    /// Without a value, one inherited from a script that runs craft would name another package.
+    fn env_or_remove(self, key: &str, value: Option<&str>) -> Self {
+        match value {
+            Some(value) => self.env(key, value),
+            None => self.env_remove(key),
+        }
     }
 
     /// Sets the variables naming the lifecycle event being run.
