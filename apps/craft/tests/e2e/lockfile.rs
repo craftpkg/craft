@@ -402,6 +402,64 @@ fn frozen_install_fails_on_an_incomplete_lockfile() {
 }
 
 #[test]
+fn frozen_install_fails_when_an_optional_dependency_lost_its_package() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.1.3"));
+    let project = Project::new(
+        &registry,
+        json!({ "optionalDependencies": { "ms": "^2.0.0" } }),
+    );
+    project.craft().arg("install").assert().success();
+    let locked = project.read_file("craft.lock");
+    let mut incomplete = lockfile(&project);
+    incomplete["packages"] = json!({});
+    project.write_file("craft.lock", &incomplete.to_string());
+
+    project
+        .craft()
+        .arg("ci")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "ms (ms@2.1.3 has no entry in craft.lock's packages)",
+        ));
+
+    project.craft().arg("install").assert().success();
+    assert_eq!(project.read_file("craft.lock"), locked);
+    assert!(project.require("ms").is_ok());
+}
+
+#[test]
+fn a_production_install_that_differs_from_the_lockfile_is_not_up_to_date() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("ms", "1.1.0"))
+        .publish(PackageFixture::new("ms", "2.0.0"));
+    let with_ms = |range: &str| json!({ "dependencies": { "ms": range } });
+    let project = Project::new(&registry, with_ms("^1.0.0"));
+    let install = |flags: &[&str]| {
+        project
+            .craft()
+            .arg("install")
+            .args(flags)
+            .assert()
+            .success()
+    };
+    install(&[]);
+    let locked = project.read_file("craft.lock");
+
+    project.write_file("package.json", &with_ms("^2.0.0").to_string());
+    install(&["--production"]);
+    assert_eq!(project.required_version("ms"), Ok("2.0.0".to_string()));
+    assert_eq!(project.read_file("craft.lock"), locked);
+
+    project.write_file("package.json", &with_ms("^1.0.0").to_string());
+    install(&["--production", "--frozen-lockfile"]);
+    assert_eq!(project.required_version("ms"), Ok("1.1.0".to_string()));
+    install(&["--production"]).stdout(predicates::str::contains("Already up to date"));
+}
+
+#[test]
 fn installs_are_frozen_in_ci() {
     let registry = MockRegistry::start();
     publish_react_stack(&registry);

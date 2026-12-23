@@ -1217,6 +1217,7 @@ fn ci_explains_a_source_inside_node_modules() {
         json!({ "name": "app", "dependencies": { "lib": "file:./node_modules/vendored" } }),
     );
     project.write_file("node_modules/vendored/package.json", r#"{ "name": "lib" }"#);
+    lock_vendored_lib(&project, &["."], ".");
 
     project.craft().arg("ci").assert().failure().stderr(
         contains("refusing to delete")
@@ -1622,18 +1623,28 @@ fn ci_removes_only_the_link_of_a_symlinked_member_node_modules() {
 }
 
 #[test]
-fn ci_refuses_to_delete_a_source_in_a_members_node_modules() {
+fn ci_deletes_nothing_when_one_folder_holds_a_source() {
     let registry = MockRegistry::start();
     let project = Project::workspace(
         &registry,
         repo_json(json!({})),
-        &[(
-            "packages/a",
-            manifest_with("a", json!({ "lib": "file:./node_modules/vendored" })),
-        )],
+        &[
+            ("packages/a", json!({ "name": "a" })),
+            (
+                "packages/b",
+                manifest_with("b", json!({ "lib": "file:./node_modules/vendored" })),
+            ),
+        ],
     );
-    let source = "packages/a/node_modules/vendored/package.json";
-    project.write_file(source, r#"{ "name": "lib" }"#);
+    project.write_file(
+        "packages/b/node_modules/vendored/package.json",
+        r#"{ "name": "lib" }"#,
+    );
+    let importers = [".", "packages/a", "packages/b"];
+    lock_vendored_lib(&project, &importers, "packages/b");
+    for dir in importers {
+        project.write_file(&format!("{dir}/node_modules/.cache/tool"), "kept");
+    }
 
     project
         .craft()
@@ -1642,7 +1653,108 @@ fn ci_refuses_to_delete_a_source_in_a_members_node_modules() {
         .failure()
         .stderr(contains("refusing to delete"));
 
-    assert!(!missing(&project, source));
+    for dir in importers {
+        assert!(!missing(
+            &project,
+            &format!("{dir}/node_modules/.cache/tool")
+        ));
+    }
+    assert!(!missing(
+        &project,
+        "packages/b/node_modules/vendored/package.json"
+    ));
+}
+
+/// Writes a craft.lock for `importers`, where `dependent` has `lib` from its own `node_modules`.
+fn lock_vendored_lib(project: &Project, importers: &[&str], dependent: &str) {
+    let path = match dependent {
+        "." => "node_modules/vendored".to_string(),
+        dir => format!("{dir}/node_modules/vendored"),
+    };
+    let key = format!("lib@file:{path}");
+    let mut locked: Value = importers.iter().map(|id| (*id, json!({}))).collect();
+    locked[dependent] = json!({
+        "dependencies": { "lib": { "specifier": "file:./node_modules/vendored", "version": key } },
+    });
+    let lockfile = json!({
+        "lockfileVersion": if importers.len() == 1 { 1 } else { 2 },
+        "importers": locked,
+        "packages": {
+            key: {
+                "name": "lib",
+                "version": "0.0.0",
+                "resolution": { "type": "directory", "path": path },
+            },
+        },
+    });
+    project.write_file("craft.lock", &lockfile.to_string());
+}
+
+#[test]
+fn ci_deletes_nothing_when_the_lockfile_is_unusable() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.1.3"));
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[("packages/a", manifest_with("a", json!({ "ms": "^2.0.0" })))],
+    );
+    project.craft().arg("install").assert().success();
+    let ci_fails_with = |message: &str| {
+        project
+            .craft()
+            .arg("ci")
+            .assert()
+            .failure()
+            .stderr(contains(message));
+        assert!(project.require_from("packages/a", "ms").is_ok());
+        assert!(!missing(&project, "node_modules/.craft/state"));
+    };
+
+    project.write_file("packages/a/craft.lock", "stray");
+    ci_fails_with("packages/a/craft.lock is inside the workspace");
+    std::fs::remove_file(project.path().join("packages/a/craft.lock")).expect("remove stray");
+
+    project.write_file(
+        "packages/a/package.json",
+        &manifest_with("a", json!({ "ms": "^2.1.0" })).to_string(),
+    );
+    ci_fails_with("craft.lock is out of date");
+
+    std::fs::remove_file(project.path().join("craft.lock")).expect("remove craft.lock");
+    ci_fails_with("craft.lock is missing");
+}
+
+#[test]
+fn frozen_installs_notice_a_locked_version_without_its_package() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("ms", "1.0.0"))
+        .publish(PackageFixture::new("ms", "1.1.0"));
+    let with_ms = |name: &str| manifest_with(name, json!({ "ms": "^1.0.0" }));
+    let project = Project::workspace(
+        &registry,
+        repo_json(json!({})),
+        &[("packages/a", with_ms("a")), ("packages/b", with_ms("b"))],
+    );
+    project.craft().arg("install").assert().success();
+    let locked = project.read_file("craft.lock");
+    let mut merged: Value = serde_json::from_str(&locked).expect("valid lockfile");
+    merged["importers"]["packages/a"]["dependencies"]["ms"]["version"] = json!("ms@1.0.0");
+    project.write_file("craft.lock", &merged.to_string());
+
+    project
+        .craft()
+        .arg("ci")
+        .assert()
+        .failure()
+        .stderr(contains(
+            "package.json: packages/a: ms (ms@1.0.0 has no entry in craft.lock's packages); run",
+        ));
+
+    project.craft().arg("install").assert().success();
+    assert_eq!(project.read_file("craft.lock"), locked);
+    project.craft().arg("ci").assert().success();
 }
 
 #[test]

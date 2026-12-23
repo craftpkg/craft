@@ -43,6 +43,12 @@ pub(crate) async fn mark_installed(
     Ok(())
 }
 
+/// Makes the next install do its work, for a `node_modules` that doesn't match craft.lock.
+pub(crate) async fn mark_outdated(context: &Context) -> Result<()> {
+    fsutil::remove_entry(&installed_state_path(context)).await?;
+    Ok(())
+}
+
 /// The lockfile plus the install mode: changing any of them means the next install has work.
 fn installed_state(lockfile: &Lockfile, mode: &InstallMode<'_>) -> Result<String> {
     let omitted = if mode.production { "omit: dev\n" } else { "" };
@@ -90,25 +96,20 @@ fn lock_use(lockfile: Option<&Lockfile>, importer: &str, package: &InstallPackag
         .map_or(LockUse::Fresh, |key| LockUse::Pinned(key.to_string()))
 }
 
-/// True when every package.json, craft.lock and `node_modules` agree, so there is nothing to do.
-/// `file:` directories always reinstall, since their source may have changed.
+/// True when `node_modules` is what `lockfile` describes, so there is nothing to do as long as
+/// [`lock_differences`] finds none. `file:` directories always reinstall, since their source may
+/// have changed.
 pub(crate) async fn is_up_to_date(
     context: &Context,
-    lockfile: Option<&Lockfile>,
+    lockfile: &Lockfile,
     workspace: &Workspace,
     mode: &InstallMode<'_>,
 ) -> bool {
-    let Some(lockfile) = lockfile else {
-        return false;
-    };
-    let matches_manifests =
-        lock_differences(lockfile, workspace).is_ok_and(|differences| differences.is_empty());
     let has_directories = lockfile
         .packages
         .values()
         .any(|package| matches!(package.resolution, LockedSource::Directory { .. }));
-    let may_skip_install =
-        matches_manifests && !has_directories && has_every_node_modules(workspace, mode.production);
+    let may_skip_install = !has_directories && has_every_node_modules(workspace, mode.production);
     if !may_skip_install {
         return false;
     }
@@ -173,7 +174,8 @@ fn importer_differences(
     let mut differences = Vec::new();
     for dependency in &dependencies {
         let difference = match locked_entry(lockfile, importer, dependency) {
-            Some(locked) => link_difference(workspace, package, dependency, locked)?,
+            Some(locked) => link_difference(workspace, package, dependency, locked)?
+                .or_else(|| missing_package(lockfile, &dependency.name, locked)),
             None => Some(specifier_difference(lockfile, importer, dependency)),
         };
         differences.extend(difference);
@@ -234,6 +236,13 @@ fn link_difference(
         source(target),
         source(locked.local_dir())
     )))
+}
+
+/// Merging craft.lock by hand can leave an entry whose package is gone.
+fn missing_package(lockfile: &Lockfile, name: &str, locked: &LockedDependency) -> Option<String> {
+    let key = &locked.version;
+    let is_missing = locked.local_dir().is_none() && !lockfile.packages.contains_key(key);
+    is_missing.then(|| format!("{name} ({key} has no entry in craft.lock's packages)"))
 }
 
 fn is_declared_in(package: &InstallPackage, name: &str, section: DependencySection) -> bool {

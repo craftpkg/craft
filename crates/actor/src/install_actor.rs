@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use contract::{Actor, Context, LockfileError, Pipeline, Result};
@@ -8,7 +9,7 @@ use pipeline::{InstallPipe, LinkerPipe};
 
 use crate::active_workspace::ActiveWorkspace;
 use crate::lock_state::{
-    InstallMode, is_up_to_date, lock_differences, mark_installed, save_lockfile,
+    InstallMode, is_up_to_date, lock_differences, mark_installed, mark_outdated, save_lockfile,
 };
 use crate::scripts::{run_install_scripts, script_policy};
 use crate::summary::{report_changes, report_installed};
@@ -26,7 +27,7 @@ pub struct InstallOptions {
     pub clean: bool,
     /// Run no lifecycle scripts at all, the project's own included.
     pub ignore_scripts: bool,
-    /// Leave `devDependencies` out, keeping craft.lock as it is.
+    /// Leave `devDependencies` out, except a member's own peers, keeping craft.lock as it is.
     pub production: bool,
 }
 
@@ -41,11 +42,6 @@ impl Actor<InstallOptions> for InstallActor {
         let active = ActiveWorkspace::load(&self.context)?;
         active.warn_about_ignored_npmrc(&self.context);
         let workspace = &active.workspace;
-        if self.options.clean {
-            for package in workspace.packages.values() {
-                fsutil::remove_entry(&workspace.dir_of(package).join("node_modules")).await?;
-            }
-        }
         let root_manifest = active.root_manifest()?;
         let lockfile = Lockfile::load(&self.context.root).await?;
         let policy = script_policy(root_manifest, self.options.ignore_scripts);
@@ -60,10 +56,22 @@ impl Actor<InstallOptions> for InstallActor {
             kept_dev,
         };
         let is_frozen = self.options.frozen_lockfile || self.context.ci;
+        let differences = lockfile
+            .as_ref()
+            .map(|lockfile| lock_differences(lockfile, workspace))
+            .transpose()?;
+        let matching_lockfile = lockfile
+            .as_ref()
+            .filter(|_| differences.as_ref().is_some_and(Vec::is_empty));
         if is_frozen {
-            ensure_lockfile_matches(lockfile.as_ref(), workspace)?;
+            ensure_lockfile_matches(differences)?;
         }
-        if is_up_to_date(&self.context, lockfile.as_ref(), workspace, &mode).await {
+        if self.options.clean {
+            remove_node_modules(workspace).await?;
+        }
+        if let Some(lockfile) = matching_lockfile
+            && is_up_to_date(&self.context, lockfile, workspace, &mode).await
+        {
             self.context.reporter.line("Already up to date");
             return Ok(());
         }
@@ -81,7 +89,10 @@ impl Actor<InstallOptions> for InstallActor {
         let keeps_lockfile = is_frozen || self.options.production;
         let installed_lockfile = match lockfile.as_ref().filter(|_| keeps_lockfile) {
             Some(lockfile) => {
-                mark_installed(&self.context, lockfile, &mode).await?;
+                match matching_lockfile {
+                    Some(_) => mark_installed(&self.context, lockfile, &mode).await?,
+                    None => mark_outdated(&self.context).await?,
+                }
                 lockfile.clone()
             }
             None => save_lockfile(&self.context, &graph, &active.specifiers(), &mode).await?,
@@ -93,14 +104,29 @@ impl Actor<InstallOptions> for InstallActor {
 }
 
 /// A frozen install needs a lockfile that already records every dependency as each package.json
-/// declares it.
-fn ensure_lockfile_matches(lockfile: Option<&Lockfile>, workspace: &Workspace) -> Result<()> {
-    let lockfile = lockfile.ok_or(LockfileError::Missing)?;
-    let differences = lock_differences(lockfile, workspace)?;
+/// declares it. `differences` is `None` without a lockfile.
+fn ensure_lockfile_matches(differences: Option<Vec<String>>) -> Result<()> {
+    let differences = differences.ok_or(LockfileError::Missing)?;
     if differences.is_empty() {
         return Ok(());
     }
     Err(LockfileError::OutOfDate { differences }.into())
+}
+
+/// Removes the `node_modules` of every package, or none when one of them can't be removed safely.
+async fn remove_node_modules(workspace: &Workspace) -> Result<()> {
+    let folders: Vec<PathBuf> = workspace
+        .packages
+        .values()
+        .map(|package| workspace.dir_of(package).join("node_modules"))
+        .collect();
+    for folder in &folders {
+        fsutil::check_removable(folder)?;
+    }
+    for folder in &folders {
+        fsutil::remove_entry(folder).await?;
+    }
+    Ok(())
 }
 
 /// Every dependency, dev dependency and optional dependency the manifest declares, sorted by
