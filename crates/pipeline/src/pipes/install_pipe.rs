@@ -376,7 +376,7 @@ impl Pipeline<ResolutionGraph> for InstallPipe {
             })
             .collect();
 
-        let resolved = resolve_peers(&ResolutionGraph { importers, nodes });
+        let resolved = resolve_peers(&ResolutionGraph { importers, nodes })?;
         for warning in &resolved.warnings {
             self.context.reporter.warn(warning);
         }

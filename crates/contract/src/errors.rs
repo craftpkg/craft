@@ -170,6 +170,23 @@ pub enum PackageError {
     NotAnObject,
 }
 
+#[derive(Error, Debug)]
+pub enum PeerError {
+    #[error("these packages need each other as dependencies and as peers in a loop that never ends: {}", shortened(.packages))]
+    EndlessNesting { packages: Vec<String> },
+}
+
+/// The first few names, and how many more there are.
+fn shortened(names: &[String]) -> String {
+    const SHOWN: usize = 6;
+    let shown = names[..names.len().min(SHOWN)].join(", ");
+    let hidden = names.len().saturating_sub(SHOWN);
+    if hidden == 0 {
+        return shown;
+    }
+    format!("{shown} and {hidden} more")
+}
+
 fn available_scripts(available: &[String]) -> String {
     if available.is_empty() {
         return String::new();

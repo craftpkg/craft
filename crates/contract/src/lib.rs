@@ -11,8 +11,9 @@ pub use anyhow::Result;
 pub use constants::{CRAFT_HOME, CRAFT_REGISTRY, CRAFT_VERSION, DEFAULT_REGISTRY};
 pub use context::{Context, Location};
 pub use errors::{
-    ContextError, IntegrityError, LockfileError, NetworkError, PackageError, PipelineError,
-    PlatformError, RegistryError, ScriptError, SpecError, TarballError, WorkspaceError,
+    ContextError, IntegrityError, LockfileError, NetworkError, PackageError, PeerError,
+    PipelineError, PlatformError, RegistryError, ScriptError, SpecError, TarballError,
+    WorkspaceError,
 };
 pub use npmrc::{Credentials, NetworkMode, RegistryConfig};
 pub use pipeline::Pipeline;

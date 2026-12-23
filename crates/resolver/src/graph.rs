@@ -21,6 +21,10 @@ impl NodeId {
         Self(format!("{name}@workspace:{dir}"))
     }
 
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// The id of this package resolved with `peers`, as `<id>_<peer id>_<peer id>…` in peer-name
     /// order; the plain id when there are none.
     pub fn with_peers<'a>(&self, peers: impl IntoIterator<Item = &'a NodeId>) -> Self {
