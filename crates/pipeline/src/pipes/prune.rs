@@ -16,7 +16,8 @@ pub(crate) struct KeptLinks {
 
 /// Removes what no importer uses any more: every entry of the root's virtual store that no
 /// top-level link of the `importers`, given by their `node_modules`, reaches, and links left
-/// dangling by that. Returns the names that aren't hoisted any more.
+/// dangling by that. A member's `node_modules` that is a symlink isn't craft's, so nothing in it is
+/// removed. Returns the names that aren't hoisted any more.
 pub async fn prune_node_modules(
     root_node_modules: &Path,
     importers: &[PathBuf],
@@ -24,7 +25,11 @@ pub async fn prune_node_modules(
     let virtual_store = root_node_modules.join(VIRTUAL_STORE_DIR);
     let importers: Vec<&Path> = importers.iter().map(PathBuf::as_path).collect();
     let reachable = reachable_entries(&importers, &virtual_store).await?;
-    remove_unused(&virtual_store, &importers, &reachable).await
+    let own: Vec<&Path> = importers
+        .into_iter()
+        .filter(|node_modules| *node_modules == root_node_modules || !node_modules.is_symlink())
+        .collect();
+    remove_unused(&virtual_store, &own, &reachable).await
 }
 
 /// Removes what is left over beyond a graph just linked: each importer's top-level links to

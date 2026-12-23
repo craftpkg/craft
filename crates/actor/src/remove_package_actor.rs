@@ -1,14 +1,15 @@
 use std::path::{Path, PathBuf};
 
 use contract::{Actor, Context, Result};
-use lockfile::{Importer, Lockfile};
-use package::{DependencySection, PackageJson, ProjectManifest, validate_name};
-use pipeline::{forget_installed_state, package_bins, prune_node_modules};
+use lockfile::Lockfile;
+use package::{DependencySection, ProjectManifest, validate_name};
+use pipeline::{forget_installed_state, prune_node_modules};
 
 use crate::active_workspace::ActiveWorkspace;
 use crate::lock_state::{
     InstallMode, is_marked_installed, lock_differences, mark_installed, save_both,
 };
+use crate::removal::{Removal, is_foreign, shares_folders};
 use crate::scripts::script_policy;
 use crate::summary::report_changes;
 
@@ -54,8 +55,7 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
             Some(lockfile) => self.is_current(&active, lockfile, &mode).await,
             None => false,
         };
-        let unlisted = self.remove_from_manifest(&mut manifest);
-        let is_manifest_changed = unlisted.len() < self.payload.packages.len();
+        let is_manifest_changed = self.remove_from_manifest(&mut manifest);
 
         forget_installed_state(&root_node_modules).await?;
         let removal = self.clean_node_modules(&active.node_modules_dirs()).await?;
@@ -76,27 +76,17 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
             after.save(&self.context.root).await?;
         }
 
-        let removed_unlisted = unlisted.iter().any(|name| removal.packages.contains(name));
+        let node_modules = self.context.project_node_modules();
         let is_still_current = was_current
-            && !removed_unlisted
-            && !self.leaves_gaps(&removal, &after, &active.target).await;
+            && !removal
+                .leaves_gaps(&before, &after, &active.target, &node_modules)
+                .await;
         if is_still_current {
             mark_installed(&self.context, &after, &mode).await?;
         }
         report_changes(&self.context, Some(&before), &after);
         Ok(())
     }
-}
-
-/// What was taken out of `node_modules`.
-#[derive(Default)]
-struct Removal {
-    packages: Vec<String>,
-    bins: Vec<String>,
-    /// Names that nothing is hoisted under any more.
-    unhoisted: Vec<String>,
-    /// Whether a folder that held links to other packages too had to be replaced.
-    replaced_folder: bool,
 }
 
 impl RemovePackageActor {
@@ -113,9 +103,9 @@ impl RemovePackageActor {
             && is_marked_installed(&self.context, lockfile, &active.workspace, mode).await
     }
 
-    /// Drops the packages from every section, returning those that weren't in any.
-    fn remove_from_manifest(&self, manifest: &mut ProjectManifest) -> Vec<String> {
-        let mut unlisted = Vec::new();
+    /// Drops the packages from every section. Returns whether any was listed.
+    fn remove_from_manifest(&self, manifest: &mut ProjectManifest) -> bool {
+        let mut is_changed = false;
         for package_name in &self.payload.packages {
             let mut was_listed = false;
             for section in DependencySection::ALL {
@@ -128,22 +118,23 @@ impl RemovePackageActor {
                 self.context.reporter.warn(format!(
                     "{package_name} is not a dependency of this project"
                 ));
-                unlisted.push(package_name.clone());
             }
+            is_changed |= was_listed;
         }
-        unlisted
+        is_changed
     }
 
     /// Removes the packages from the project's own `node_modules`, then what none of `importers`,
     /// the `node_modules` of every package, uses any more.
     async fn clean_node_modules(&self, importers: &[PathBuf]) -> Result<Removal> {
         let node_modules = self.context.project_node_modules();
-        let mut removal = Removal::default();
-        if is_shared(&node_modules, importers) {
-            removal.replaced_folder = true;
-            if node_modules.is_symlink() {
-                fsutil::remove_entry(&node_modules).await?;
-            }
+        let root_node_modules = self.context.root_node_modules();
+        let mut removal = Removal {
+            shares_folders: shares_folders(&root_node_modules, importers),
+            ..Removal::default()
+        };
+        if is_foreign(&node_modules, &root_node_modules, importers) {
+            fsutil::remove_entry(&node_modules).await?;
         }
 
         for package_name in &self.payload.packages {
@@ -152,7 +143,7 @@ impl RemovePackageActor {
                 removal.bins.push(bin_name);
             }
 
-            removal.replaced_folder |= make_scope_real(&node_modules, package_name).await?;
+            removal.replaced_scope |= make_scope_real(&node_modules, package_name).await?;
             if fsutil::remove_entry(&node_modules.join(package_name)).await? {
                 debug::info!("Removed {} from node_modules", package_name);
                 removal.packages.push(package_name.clone());
@@ -160,71 +151,9 @@ impl RemovePackageActor {
                 debug::warning!("Package {} not found in node_modules", package_name);
             }
         }
-        removal.unhoisted =
-            prune_node_modules(&self.context.root_node_modules(), importers).await?;
+        removal.unhoisted = prune_node_modules(&root_node_modules, importers).await?;
         Ok(removal)
     }
-
-    /// Whether an install would put something back: a link in a folder that was replaced, a
-    /// package hoisted under the name of a removed one, or a bin that two packages declare.
-    async fn leaves_gaps(&self, removal: &Removal, lockfile: &Lockfile, target: &str) -> bool {
-        let has_link_gap = removal.replaced_folder
-            || removal
-                .unhoisted
-                .iter()
-                .any(|name| is_needed_by_a_package(lockfile, name));
-        if has_link_gap {
-            return true;
-        }
-
-        let node_modules = self.context.project_node_modules();
-        for name in lockfile.importer(target).into_iter().flat_map(direct_names) {
-            let package_dir = node_modules.join(name);
-            let Ok(manifest) = PackageJson::from_file(&package_dir.join("package.json")).await
-            else {
-                continue;
-            };
-            let bins = package_bins(
-                manifest.name.as_deref().unwrap_or(name),
-                &manifest,
-                &package_dir,
-            );
-            if removal.bins.iter().any(|bin| bins.contains_key(bin)) {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-/// Whether another of `importers` is the same folder as `node_modules`, through a symlink.
-fn is_shared(node_modules: &Path, importers: &[PathBuf]) -> bool {
-    let Ok(real) = std::fs::canonicalize(node_modules) else {
-        return false;
-    };
-    importers
-        .iter()
-        .filter(|other| *other != node_modules)
-        .any(|other| std::fs::canonicalize(other).is_ok_and(|other| other == real))
-}
-
-fn is_needed_by_a_package(lockfile: &Lockfile, name: &str) -> bool {
-    lockfile.packages.values().any(|package| {
-        let sections = [
-            &package.dependencies,
-            &package.peer_dependencies,
-            &package.optional_dependencies,
-        ];
-        sections.iter().any(|section| section.contains_key(name))
-    })
-}
-
-fn direct_names(importer: &Importer) -> impl Iterator<Item = &String> {
-    importer
-        .dependencies
-        .keys()
-        .chain(importer.dev_dependencies.keys())
-        .chain(importer.optional_dependencies.keys())
 }
 
 /// Replaces the package's `@scope` directory when it is a symlink, whose target isn't craft's to

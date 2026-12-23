@@ -7,6 +7,7 @@ mod inspect_actor;
 mod install_actor;
 mod lock_state;
 mod outdated_actor;
+mod removal;
 mod remove_package_actor;
 mod run_script_actor;
 mod scripts;

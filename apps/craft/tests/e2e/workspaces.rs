@@ -2801,6 +2801,124 @@ fn removing_from_a_member_sharing_the_roots_node_modules_leaves_the_roots() {
     assert!(project.require_from("packages/a", "left").is_ok());
 }
 
+#[cfg(unix)]
+#[test]
+fn remove_never_reaches_through_a_members_symlinked_node_modules() {
+    let registry = MockRegistry::start();
+    let outside = tempfile::tempdir().expect("tempdir");
+    let mine = outside.path().join("ms/mine.txt");
+    std::fs::create_dir_all(outside.path().join("ms")).expect("create folder");
+    let empty_scope = outside.path().join("@empty");
+    std::fs::create_dir_all(&empty_scope).expect("create folder");
+    std::fs::write(&mine, "mine").expect("write file");
+    let dangling = outside.path().join("dangling");
+    std::os::unix::fs::symlink("/nonexistent", &dangling).expect("create symlink");
+    for (linked, target) in [("packages/a", "packages/a"), ("packages/b", "packages/a")] {
+        let project = workspace_sharing_ms(&registry);
+        let node_modules = format!("{linked}/node_modules");
+        remove_dir(&project, &node_modules);
+        let outside = outside.path().to_str().expect("UTF-8 path");
+        symlink(&project, outside, &node_modules);
+
+        project
+            .craft_in(target)
+            .args(["remove", "ms"])
+            .assert()
+            .success();
+
+        assert!(mine.is_file(), "{linked}");
+        assert!(dangling.is_symlink(), "{linked}");
+        assert!(empty_scope.is_dir(), "{linked}");
+        project
+            .craft()
+            .arg("install")
+            .assert()
+            .success()
+            .stdout(contains("Already up to date").not());
+        assert!(project.require_from("packages/a", "left").is_ok());
+        assert!(project.require_from("packages/b", "ms").is_ok());
+        assert!(mine.is_file(), "{linked}");
+    }
+}
+
+/// The version of `react` that `uik` loads, reached from `dir` through `path`, each installed
+/// beside the package before it.
+fn react_of_uik(project: &Project, dir: &str, path: &[&str]) -> Value {
+    let mut modules = project.path().join(dir).join("node_modules");
+    for name in path {
+        let package = std::fs::canonicalize(modules.join(name)).expect("package is installed");
+        modules = package.parent().expect("package is in a folder").into();
+    }
+    let manifest = std::fs::read_to_string(modules.join("react/package.json")).expect("react");
+    serde_json::from_str::<Value>(&manifest).expect("valid JSON")["version"].clone()
+}
+
+#[test]
+fn install_after_removing_a_peer_matches_ci() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("react", "18.0.0"))
+        .publish(PackageFixture::new("react", "19.0.0"))
+        .publish(PackageFixture::new("uik", "1.0.0").peer_dependency("react", ">=18"))
+        .publish(PackageFixture::new("other", "1.0.0").dependency("uik", "^1.0.0"));
+    let newer = || manifest_with("b", json!({ "react": "^19.0.0" }));
+    let direct = json!({ "react": "^18.0.0", "uik": "^1.0.0" });
+    let deeper = json!({ "react": "^18.0.0", "other": "^1.0.0" });
+    for (dir, root, member, path) in [
+        (".", direct, json!({ "name": "a" }), &["uik"][..]),
+        (
+            "packages/a",
+            json!({}),
+            manifest_with("a", deeper),
+            &["other", "uik"],
+        ),
+    ] {
+        let project = Project::workspace(
+            &registry,
+            repo_json(root),
+            &[("packages/a", member), ("packages/b", newer())],
+        );
+        project.craft().arg("install").assert().success();
+        assert_eq!(react_of_uik(&project, dir, path), "18.0.0");
+        project
+            .craft_in(dir)
+            .args(["remove", "react"])
+            .assert()
+            .success();
+        let after_remove = project.read_file("craft.lock");
+
+        project.craft().arg("install").assert().success();
+
+        let installed = react_of_uik(&project, dir, path);
+        let after_install = project.read_file("craft.lock");
+        for lockfile in [after_install, after_remove] {
+            project.write_file("craft.lock", &lockfile);
+            project.craft().arg("ci").assert().success();
+            assert_eq!(react_of_uik(&project, dir, path), installed, "{dir}");
+        }
+    }
+}
+
+#[test]
+fn install_hoists_again_after_removing_a_root_dependency() {
+    let registry = MockRegistry::start();
+    registry
+        .publish(PackageFixture::new("ms", "1.0.0"))
+        .publish(PackageFixture::new("ms", "2.0.0"))
+        .publish(PackageFixture::new("x1", "1.0.0").dependency("ms", "^1.0.0"))
+        .publish(PackageFixture::new("x2", "1.0.0").dependency("ms", "^2.0.0"));
+    let dependencies = json!({ "ms": "^1.0.0", "x1": "^1.0.0", "x2": "^1.0.0" });
+    let project = Project::new(&registry, manifest_with("app", dependencies));
+    project.craft().arg("install").assert().success();
+    project.craft().args(["remove", "ms"]).assert().success();
+
+    project.craft().arg("install").assert().success();
+
+    let hoisted = json_file(&project, "node_modules/.craft/node_modules/ms/package.json");
+    assert_eq!(hoisted["version"], "2.0.0");
+    assert_up_to_date(&project);
+}
+
 #[test]
 fn remove_deletes_nothing_when_a_file_cannot_be_read() {
     let registry = MockRegistry::start();
