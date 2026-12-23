@@ -202,6 +202,35 @@ fn reports_invalid_workspaces_patterns() {
 }
 
 #[test]
+fn explains_a_workspace_dependency_outside_the_workspace() {
+    let registry = MockRegistry::start();
+    let project = Project::workspace(
+        &registry,
+        json!({
+            "name": "repo",
+            "workspaces": ["packages/*"],
+            "dependencies": { "lib": "file:vendor/lib" },
+        }),
+        &[
+            ("packages/ui", json!({ "name": "ui" })),
+            (
+                "vendor/lib",
+                json!({ "name": "lib", "dependencies": { "ui": "workspace:*" } }),
+            ),
+        ],
+    );
+
+    project
+        .craft()
+        .arg("install")
+        .assert()
+        .failure()
+        .stderr(contains(
+            "ui@workspace:* can't be installed: workspace: only works in the packages of the workspace",
+        ));
+}
+
+#[test]
 fn installs_every_package_from_the_root_into_one_lockfile() {
     let registry = MockRegistry::start();
     registry.publish(PackageFixture::new("ms", "2.1.3"));

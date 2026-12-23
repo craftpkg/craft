@@ -86,11 +86,10 @@ pub enum SpecError {
     #[error("invalid dependency spec: {dependency}")]
     Invalid { dependency: String },
 
-    #[error("{kind} dependencies are not supported yet: {dependency}")]
-    Unsupported {
-        kind: &'static str,
-        dependency: String,
-    },
+    #[error(
+        "{dependency} can't be installed: workspace: only works in the packages of the workspace"
+    )]
+    OutsideWorkspace { dependency: String },
 }
 
 #[derive(Error, Debug)]

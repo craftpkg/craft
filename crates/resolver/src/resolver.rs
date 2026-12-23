@@ -108,8 +108,7 @@ impl Resolver {
                 )
                 .await
             }
-            DependencySpec::Workspace { .. } => Err(SpecError::Unsupported {
-                kind: spec.kind(),
+            DependencySpec::Workspace { .. } => Err(SpecError::OutsideWorkspace {
                 dependency: package.to_string(),
             }
             .into()),
@@ -183,12 +182,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_unsupported_specs_are_reported() {
+    async fn test_workspace_specs_outside_the_workspace_are_reported() {
         let resolver = Resolver::new(&temp_context());
         let cases = [(
             "lib",
             Some("workspace:*"),
-            "workspace: dependencies are not supported yet: lib@workspace:*",
+            "lib@workspace:* can't be installed: workspace: only works in the packages of the workspace",
         )];
 
         for (name, spec, message) in cases {

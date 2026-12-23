@@ -93,7 +93,7 @@ error: could not install apps/web
 
 A dist-tag, such as `latest`, always means the registry. So do the dependencies of packages that come from the registry.
 
-`file:` and `link:` [keep their usual meaning](./dependency-sources#local-packages), even when they point at a member. `file:` makes a copy, and that copy is taken before the member's own scripts run. If a script builds the member, the copy holds the files from before the build. Use `workspace:` instead.
+`file:` and `link:` [keep their usual meaning](./dependency-sources#local-packages), even when they point at a member. `file:` makes a copy, and that copy is taken before the member's own scripts run. If a script builds the member, the copy holds the files from before the build. A copy also can't use `workspace:` for its own dependencies, which only works in the packages of the workspace, so a `file:` package that does fails to install. Use `workspace:` instead of `file:`.
 
 If members depend on each other in a circle, craft installs them and warns:
 
