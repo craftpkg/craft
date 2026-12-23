@@ -1,10 +1,13 @@
+use anyhow::Context as _;
 use contract::{Actor, Context, Pipeline};
-use lockfile::Lockfile;
+use lockfile::{Lockfile, ROOT_IMPORTER};
 use package::{DependencySection, DependencySpec, InstallPackage, PackageJson, ProjectManifest};
 use pipeline::{InstallPipe, LinkerPipe};
 use resolver::{ArtifactSource, Edge, ResolvedArtifact};
 
-use crate::install_actor::{manifest_packages, manifest_specifiers};
+use crate::install_actor::{
+    manifest_packages, manifest_specifiers, project_importer, project_specifiers,
+};
 use crate::lock_state::{InstallMode, save_lockfile, with_lock_preference};
 use crate::scripts::{run_install_scripts, script_policy};
 use crate::summary::{report_changes, report_installed};
@@ -45,7 +48,7 @@ impl Actor<AddActorPayload> for AddPackageActor {
         let mut manifest = ProjectManifest::open(&package_json_path).await?;
         let package_json = PackageJson::from_file(&package_json_path).await?;
 
-        let lockfile = Lockfile::load(&self.context.project).await?;
+        let lockfile = Lockfile::load(&self.context.root).await?;
         let added: Vec<InstallPackage> = self
             .payload
             .packages
@@ -58,32 +61,42 @@ impl Actor<AddActorPayload> for AddPackageActor {
             .map(|package| with_lock_preference(lockfile.as_ref(), package))
             .collect();
 
-        let mut graph = InstallPipe::new(&self.context, [existing, added.clone()].concat())
+        let packages = [existing, added.clone()].concat();
+        let importers = vec![project_importer(&self.context, &package_json, packages)];
+        let mut graph = InstallPipe::new(&self.context, importers)
             .with_lockfile(lockfile.as_ref())
             .into_graph()
             .await?;
-        let added_roots: Vec<Edge> = added
+        let project = graph
+            .importers
+            .get_mut(ROOT_IMPORTER)
+            .context("the project is missing from the resolution graph")?;
+        let added_edges: Vec<Edge> = added
             .iter()
-            .filter_map(|package| root_for(&graph.roots, package).cloned())
+            .filter_map(|package| edge_for(&project.dependencies, package).cloned())
             .collect();
-        graph.roots.retain(|root| {
-            let is_replaced = added_roots.iter().any(|added| added.name == root.name);
+        project.dependencies.retain(|edge| {
+            let is_replaced = added_edges.iter().any(|added| added.name == edge.name);
             !is_replaced
         });
-        graph.roots.extend(added_roots.iter().cloned());
+        project.dependencies.extend(added_edges.iter().cloned());
         LinkerPipe::new(&self.context, graph.clone()).run().await?;
         let policy = script_policy(&package_json, self.payload.ignore_scripts);
         run_install_scripts(&self.context, graph.clone(), &package_json, &policy, false).await?;
 
         let mut specifiers = manifest_specifiers(&package_json);
-        for root in &added_roots {
-            let spec = saved_spec(root, &graph.target(root)?.artifact, self.payload.is_exact);
-            debug::info!("Saving {}@{}", root.name, spec);
-            save_dependency(&mut manifest, self.section(), &root.name, &spec);
+        for edge in &added_edges {
+            let Some(node_id) = edge.target.package() else {
+                continue;
+            };
+            let artifact = &graph.node(node_id)?.artifact;
+            let spec = saved_spec(edge, artifact, self.payload.is_exact);
+            debug::info!("Saving {}@{}", edge.name, spec);
+            save_dependency(&mut manifest, self.section(), &edge.name, &spec);
             if self.payload.is_peer {
-                manifest.set_dependency(DependencySection::PeerDependencies, &root.name, &spec);
+                manifest.set_dependency(DependencySection::PeerDependencies, &edge.name, &spec);
             }
-            specifiers.insert(root.name.clone(), spec);
+            specifiers.insert(edge.name.clone(), spec);
         }
 
         manifest.save().await?;
@@ -92,7 +105,13 @@ impl Actor<AddActorPayload> for AddPackageActor {
             policy: &policy,
             production: false,
         };
-        let installed_lockfile = save_lockfile(&self.context, &graph, &specifiers, &mode).await?;
+        let installed_lockfile = save_lockfile(
+            &self.context,
+            &graph,
+            &project_specifiers(specifiers),
+            &mode,
+        )
+        .await?;
         report_changes(&self.context, lockfile.as_ref(), &installed_lockfile);
         report_installed(&self.context, &graph, started);
         Ok(())
@@ -122,29 +141,29 @@ impl AddPackageActor {
     }
 }
 
-/// The root edge an added package resolved to: matched by name and spec, or for a bare
+/// The project's edge an added package resolved to: matched by name and spec, or for a bare
 /// location such as `./libs/x` by the location it is saved under, since its name comes from
 /// the package found there.
-fn root_for<'g>(roots: &'g [Edge], package: &InstallPackage) -> Option<&'g Edge> {
+fn edge_for<'g>(dependencies: &'g [Edge], package: &InstallPackage) -> Option<&'g Edge> {
     let location = package
         .version
         .is_none()
         .then(|| DependencySpec::parse(&package.name, None).ok())
         .flatten()
         .and_then(|spec| spec.location_spec());
-    roots.iter().find(|root| match &location {
-        Some(location) => root.spec.as_ref() == Some(location),
-        None => root.name == package.name && root.spec == package.version,
+    dependencies.iter().find(|edge| match &location {
+        Some(location) => edge.spec.as_ref() == Some(location),
+        None => edge.name == package.name && edge.spec == package.version,
     })
 }
 
 /// The spec written to package.json, as npm saves it: a caret range on the resolved version (or
 /// the exact version with `--exact`), kept behind the `npm:` prefix for an alias. Local and URL
 /// dependencies keep their location.
-fn saved_spec(root: &Edge, artifact: &ResolvedArtifact, is_exact: bool) -> String {
+fn saved_spec(edge: &Edge, artifact: &ResolvedArtifact, is_exact: bool) -> String {
     let is_registry_package = matches!(artifact.source, ArtifactSource::Registry { .. });
     if !is_registry_package {
-        return root
+        return edge
             .spec
             .clone()
             .unwrap_or_else(|| artifact.version.clone());
@@ -156,7 +175,7 @@ fn saved_spec(root: &Edge, artifact: &ResolvedArtifact, is_exact: bool) -> Strin
         format!("^{}", artifact.version)
     };
 
-    let is_alias = root.name != artifact.name;
+    let is_alias = edge.name != artifact.name;
     if is_alias {
         format!("npm:{}@{range}", artifact.name)
     } else {
@@ -218,16 +237,16 @@ mod tests {
     #[test]
     fn test_saved_spec_follows_npm_save_rules() {
         let ms = artifact("ms", "2.1.3");
-        assert_eq!(saved_spec(&root("ms", &ms), &ms, false), "^2.1.3");
-        assert_eq!(saved_spec(&root("ms", &ms), &ms, true), "2.1.3");
+        assert_eq!(saved_spec(&edge("ms", &ms), &ms, false), "^2.1.3");
+        assert_eq!(saved_spec(&edge("ms", &ms), &ms, true), "2.1.3");
 
         let string_width = artifact("string-width", "4.2.3");
         assert_eq!(
-            saved_spec(&root("sw", &string_width), &string_width, false),
+            saved_spec(&edge("sw", &string_width), &string_width, false),
             "npm:string-width@^4.2.3"
         );
         assert_eq!(
-            saved_spec(&root("sw", &string_width), &string_width, true),
+            saved_spec(&edge("sw", &string_width), &string_width, true),
             "npm:string-width@4.2.3"
         );
     }
@@ -264,11 +283,14 @@ mod tests {
         }
     }
 
-    fn root(name: &str, artifact: &ResolvedArtifact) -> Edge {
+    fn edge(name: &str, artifact: &ResolvedArtifact) -> Edge {
         Edge {
             name: name.to_string(),
             spec: None,
-            target: resolver::NodeId::new(&artifact.name, &artifact.version),
+            target: resolver::EdgeTarget::Package(resolver::NodeId::new(
+                &artifact.name,
+                &artifact.version,
+            )),
             kind: resolver::DependencyKind::Production,
         }
     }

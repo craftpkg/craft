@@ -6,9 +6,13 @@ use contract::{LockfileError, Result};
 use serde::{Deserialize, Serialize};
 
 pub const LOCKFILE_NAME: &str = "craft.lock";
-pub const LOCKFILE_VERSION: u32 = 1;
-/// The importer key of the project itself; workspaces (Phase 7) add one per package.
+/// The highest version this craft reads.
+pub const LOCKFILE_VERSION: u32 = 2;
+const SINGLE_IMPORTER_VERSION: u32 = 1;
+/// The importer key of the project itself, or of the workspace root.
 pub const ROOT_IMPORTER: &str = ".";
+/// Marks a locked version as a link to another importer, followed by that importer's key.
+pub const LOCAL_LINK_PREFIX: &str = "workspace:";
 
 /// `craft.lock`: what every dependency resolved to, so installs are reproducible. Maps are
 /// sorted and the file is pretty-printed so changes review well.
@@ -36,8 +40,16 @@ pub struct Importer {
 pub struct LockedDependency {
     /// The spec as written in package.json; a changed specifier invalidates the entry.
     pub specifier: String,
-    /// The key of the package it resolved to in [`Lockfile::packages`].
+    /// The key of the package it resolved to in [`Lockfile::packages`], or
+    /// `workspace:<importer>` for a link to another package of the workspace.
     pub version: String,
+}
+
+impl LockedDependency {
+    /// The importer a local link points to: `workspace:packages/ui` → `packages/ui`.
+    pub fn local_dir(&self) -> Option<&str> {
+        self.version.strip_prefix(LOCAL_LINK_PREFIX)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,7 +76,7 @@ pub struct LockedPackage {
     pub libc: Vec<String>,
 }
 
-/// Where a package came from. Paths are relative to the project directory.
+/// Where a package came from. Paths are relative to the directory craft.lock is in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum LockedSource {
@@ -113,15 +125,29 @@ impl LockedPackage {
 
 impl Default for Lockfile {
     fn default() -> Self {
-        Self {
-            lockfile_version: LOCKFILE_VERSION,
-            importers: BTreeMap::new(),
-            packages: BTreeMap::new(),
-        }
+        Self::new(BTreeMap::new(), BTreeMap::new())
     }
 }
 
 impl Lockfile {
+    /// Version 1 for a single project, so older versions of craft still read it; version 2 for a
+    /// workspace.
+    pub fn new(
+        importers: BTreeMap<String, Importer>,
+        packages: BTreeMap<String, LockedPackage>,
+    ) -> Self {
+        let lockfile_version = if importers.len() <= 1 {
+            SINGLE_IMPORTER_VERSION
+        } else {
+            LOCKFILE_VERSION
+        };
+        Self {
+            lockfile_version,
+            importers,
+            packages,
+        }
+    }
+
     /// Reads `craft.lock` from `project_dir`; `None` when the project has none yet.
     pub async fn load(project_dir: &Path) -> Result<Option<Self>> {
         let path = project_dir.join(LOCKFILE_NAME);
@@ -162,28 +188,41 @@ impl Lockfile {
         Ok(written)
     }
 
-    pub fn root(&self) -> Option<&Importer> {
-        self.importers.get(ROOT_IMPORTER)
+    pub fn importer(&self, id: &str) -> Option<&Importer> {
+        self.importers.get(id)
     }
 
-    /// Drops `name` from the project's dependencies, along with every package nothing else
-    /// still reaches. Returns whether the project listed it.
-    pub fn remove_dependency(&mut self, name: &str) -> bool {
-        let Some(root) = self.importers.get_mut(ROOT_IMPORTER) else {
+    /// Drops `name` from an importer's dependencies, along with every package nothing else
+    /// still reaches. Returns whether the importer listed it.
+    pub fn remove_dependency(&mut self, importer: &str, name: &str) -> bool {
+        let Some(importer) = self.importers.get_mut(importer) else {
             return false;
         };
-        let was_dependency = root.dependencies.remove(name).is_some();
-        let was_dev_dependency = root.dev_dependencies.remove(name).is_some();
-        let was_optional_dependency = root.optional_dependencies.remove(name).is_some();
+        let was_dependency = importer.dependencies.remove(name).is_some();
+        let was_dev_dependency = importer.dev_dependencies.remove(name).is_some();
+        let was_optional_dependency = importer.optional_dependencies.remove(name).is_some();
         self.prune_unreachable();
         was_dependency || was_dev_dependency || was_optional_dependency
     }
 
+    /// The keys of every package the importer's own dependencies lead to. Local links are not
+    /// followed into the importers they point to.
+    pub fn reachable_from(&self, importer: &str) -> BTreeSet<String> {
+        self.reachable(self.importer(importer))
+    }
+
     fn prune_unreachable(&mut self) {
+        let reachable = self.reachable(self.importers.values());
+        self.packages.retain(|key, _| reachable.contains(key));
+    }
+
+    fn reachable<'a>(
+        &'a self,
+        importers: impl IntoIterator<Item = &'a Importer>,
+    ) -> BTreeSet<String> {
         let mut reachable = BTreeSet::new();
-        let mut pending: Vec<&String> = self
-            .importers
-            .values()
+        let mut pending: Vec<&String> = importers
+            .into_iter()
             .flat_map(|importer| {
                 importer
                     .dependencies
@@ -194,16 +233,17 @@ impl Lockfile {
             .map(|dependency| &dependency.version)
             .collect();
         while let Some(key) = pending.pop() {
+            let Some(package) = self.packages.get(key) else {
+                continue;
+            };
             if !reachable.insert(key.clone()) {
                 continue;
             }
-            if let Some(package) = self.packages.get(key) {
-                pending.extend(package.dependencies.values());
-                pending.extend(package.peer_dependencies.values());
-                pending.extend(package.optional_dependencies.values());
-            }
+            pending.extend(package.dependencies.values());
+            pending.extend(package.peer_dependencies.values());
+            pending.extend(package.optional_dependencies.values());
         }
-        self.packages.retain(|key, _| reachable.contains(key));
+        reachable
     }
 }
 
@@ -304,8 +344,135 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "craft.lock has lockfileVersion 9, but this craft reads up to 1; upgrade craft"
+            "craft.lock has lockfileVersion 9, but this craft reads up to 2; upgrade craft"
         );
+    }
+
+    #[test]
+    fn test_one_importer_renders_version_1() {
+        let lockfile = Lockfile::new(
+            BTreeMap::from([(ROOT_IMPORTER.to_string(), Importer::default())]),
+            BTreeMap::new(),
+        );
+
+        assert_eq!(lockfile.lockfile_version, 1);
+    }
+
+    #[test]
+    fn test_two_importers_render_version_2() {
+        let lockfile = Lockfile::new(
+            BTreeMap::from([
+                (ROOT_IMPORTER.to_string(), Importer::default()),
+                ("packages/ui".to_string(), Importer::default()),
+            ]),
+            BTreeMap::new(),
+        );
+
+        assert_eq!(lockfile.lockfile_version, 2);
+    }
+
+    #[test]
+    fn test_reads_versions_1_and_2_but_not_3() {
+        let parse = |version: u32| {
+            Lockfile::parse(&format!(
+                r#"{{ "lockfileVersion": {version}, "importers": {{}}, "packages": {{}} }}"#
+            ))
+        };
+
+        assert_eq!(parse(1).unwrap().lockfile_version, 1);
+        assert_eq!(parse(2).unwrap().lockfile_version, 2);
+        let error = parse(3).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<LockfileError>(),
+            Some(LockfileError::UnsupportedVersion {
+                found: 3,
+                supported: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn test_local_links_are_not_package_keys() {
+        let root = importer(&[("ui", "workspace:packages/ui"), ("ms", "ms@2.1.3")]);
+        let mut lockfile = Lockfile::new(
+            BTreeMap::from([
+                (ROOT_IMPORTER.to_string(), root),
+                ("packages/ui".to_string(), Importer::default()),
+            ]),
+            BTreeMap::from([package("ms", "2.1.3", &[])]),
+        );
+        assert_eq!(
+            lockfile.reachable_from(ROOT_IMPORTER),
+            BTreeSet::from(["ms@2.1.3".to_string()])
+        );
+
+        assert!(lockfile.remove_dependency(ROOT_IMPORTER, "ms"));
+
+        assert!(lockfile.packages.is_empty());
+        let root = lockfile.importer(ROOT_IMPORTER).unwrap();
+        assert_eq!(root.dependencies["ui"].local_dir(), Some("packages/ui"));
+    }
+
+    #[test]
+    fn test_reachable_from_one_importer() {
+        let lockfile = Lockfile::new(
+            BTreeMap::from([
+                ("a".to_string(), importer(&[("x", "x@1.0.0")])),
+                ("b".to_string(), importer(&[("z", "z@1.0.0")])),
+            ]),
+            BTreeMap::from([
+                package("x", "1.0.0", &[("y", "y@1.0.0")]),
+                package("y", "1.0.0", &[]),
+                package("z", "1.0.0", &[]),
+            ]),
+        );
+
+        assert_eq!(
+            lockfile.reachable_from("a"),
+            BTreeSet::from(["x@1.0.0".to_string(), "y@1.0.0".to_string()])
+        );
+        assert!(lockfile.reachable_from("missing").is_empty());
+    }
+
+    #[test]
+    fn test_only_workspace_versions_are_local() {
+        assert_eq!(locked("workspace:.").local_dir(), Some("."));
+        assert_eq!(locked("ms@2.1.3").local_dir(), None);
+        assert_eq!(locked("ui@link:libs/ui").local_dir(), None);
+    }
+
+    fn locked(version: &str) -> LockedDependency {
+        LockedDependency {
+            specifier: "*".to_string(),
+            version: version.to_string(),
+        }
+    }
+
+    fn importer(dependencies: &[(&str, &str)]) -> Importer {
+        Importer {
+            dependencies: dependencies
+                .iter()
+                .map(|(name, version)| (name.to_string(), locked(version)))
+                .collect(),
+            ..Importer::default()
+        }
+    }
+
+    fn package(
+        name: &str,
+        version: &str,
+        dependencies: &[(&str, &str)],
+    ) -> (String, LockedPackage) {
+        let source = LockedSource::Registry {
+            tarball: String::new(),
+            integrity: None,
+        };
+        let mut package = LockedPackage::new(name, version, source);
+        package.dependencies = dependencies
+            .iter()
+            .map(|(name, key)| (name.to_string(), key.to_string()))
+            .collect();
+        (format!("{name}@{version}"), package)
     }
 
     #[test]
@@ -328,9 +495,9 @@ mod tests {
         };
         lockfile.packages.insert("react@19.2.0".to_string(), react);
 
-        assert!(!lockfile.remove_dependency("missing"));
+        assert!(!lockfile.remove_dependency(ROOT_IMPORTER, "missing"));
         assert_eq!(lockfile.packages.len(), 2);
-        assert!(lockfile.remove_dependency("ui"));
+        assert!(lockfile.remove_dependency(ROOT_IMPORTER, "ui"));
         assert!(lockfile.packages.is_empty());
     }
 

@@ -411,7 +411,7 @@ fn rejects_a_lockfile_from_a_newer_craft() {
         .assert()
         .failure()
         .stderr(contains(
-            "craft.lock has lockfileVersion 99, but this craft reads up to 1; upgrade craft",
+            "craft.lock has lockfileVersion 99, but this craft reads up to 2; upgrade craft",
         ));
     assert!(registry.requested_paths().is_empty());
 }

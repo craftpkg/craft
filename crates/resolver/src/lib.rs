@@ -9,7 +9,10 @@ pub mod resolved_artifact;
 pub mod resolver;
 mod sources;
 
-pub use graph::{DependencyKind, Edge, NodeId, PeerDependency, ResolutionGraph, ResolvedNode};
+pub use graph::{
+    DependencyKind, Edge, EdgeTarget, GraphImporter, NodeId, PeerDependency, ResolutionGraph,
+    ResolvedNode,
+};
 pub use locked::LockPreferences;
 pub use npm::NpmResolver;
 pub use resolved_artifact::{ArtifactSource, ResolvedArtifact, short_hash};

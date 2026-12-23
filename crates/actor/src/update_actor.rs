@@ -1,12 +1,14 @@
 use std::time::Instant;
 
 use contract::{Actor, Context, Pipeline, Result};
-use lockfile::Lockfile;
+use lockfile::{Lockfile, ROOT_IMPORTER};
 use package::{DependencySpec, InstallPackage, PackageJson, ProjectManifest, VersionRequirement};
 use pipeline::{InstallPipe, LinkerPipe};
-use resolver::{ArtifactSource, ResolvedArtifact};
+use resolver::{ArtifactSource, Edge, ResolvedArtifact};
 
-use crate::install_actor::{manifest_packages, manifest_specifiers};
+use crate::install_actor::{
+    manifest_packages, manifest_specifiers, project_importer, project_specifiers,
+};
 use crate::lock_state::{InstallMode, save_lockfile, with_lock_preference};
 use crate::outdated_actor::with_requirement;
 use crate::scripts::{run_install_scripts, script_policy};
@@ -37,7 +39,7 @@ impl Actor<UpdatePayload> for UpdateActor {
         let package_json_path = self.context.project_package_json();
         let package_json = PackageJson::from_file(&package_json_path).await?;
         let mut manifest = ProjectManifest::open(&package_json_path).await?;
-        let lockfile = Lockfile::load(&self.context.project).await?;
+        let lockfile = Lockfile::load(&self.context.root).await?;
         let declared = manifest_packages(&package_json);
 
         let unknown: Vec<&String> = self
@@ -57,7 +59,8 @@ impl Actor<UpdatePayload> for UpdateActor {
             .collect();
         let updates_everything = self.payload.packages.is_empty();
         let preferred = lockfile.as_ref().filter(|_| !updates_everything);
-        let graph = InstallPipe::new(&self.context, packages)
+        let importers = vec![project_importer(&self.context, &package_json, packages)];
+        let graph = InstallPipe::new(&self.context, importers)
             .with_lockfile(preferred)
             .into_graph()
             .await?;
@@ -67,17 +70,25 @@ impl Actor<UpdatePayload> for UpdateActor {
 
         let mut specifiers = manifest_specifiers(&package_json);
         if self.payload.latest {
+            let dependencies: &[Edge] = graph
+                .importers
+                .get(ROOT_IMPORTER)
+                .map_or(&[], |project| &project.dependencies);
             for package in declared
                 .iter()
                 .filter(|package| self.is_target(&package.name))
             {
-                let Some(root) = graph.roots.iter().find(|root| root.name == package.name) else {
+                let resolved = dependencies
+                    .iter()
+                    .find(|edge| edge.name == package.name)
+                    .and_then(|edge| edge.target.package());
+                let Some(node_id) = resolved else {
                     continue;
                 };
                 let Some(old_spec) = &package.version else {
                     continue;
                 };
-                let artifact = &graph.target(root)?.artifact;
+                let artifact = &graph.node(node_id)?.artifact;
                 let Some(spec) = rewritten_spec(&package.name, old_spec, artifact) else {
                     continue;
                 };
@@ -91,7 +102,13 @@ impl Actor<UpdatePayload> for UpdateActor {
             policy: &policy,
             production: false,
         };
-        let installed_lockfile = save_lockfile(&self.context, &graph, &specifiers, &mode).await?;
+        let installed_lockfile = save_lockfile(
+            &self.context,
+            &graph,
+            &project_specifiers(specifiers),
+            &mode,
+        )
+        .await?;
         report_changes(&self.context, lockfile.as_ref(), &installed_lockfile);
         report_installed(&self.context, &graph, started);
         Ok(())

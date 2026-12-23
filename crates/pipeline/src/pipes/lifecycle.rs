@@ -54,7 +54,7 @@ pub struct LifecyclePipe {
 impl LifecyclePipe {
     pub fn new(context: &Context, graph: ResolutionGraph, policy: ScriptPolicy) -> Self {
         Self {
-            store: VirtualStore::new(&context.project_node_modules()),
+            store: VirtualStore::new(&context.root_node_modules()),
             context: context.clone(),
             graph,
             policy,
@@ -203,10 +203,15 @@ fn installed_manifest(package_dir: &std::path::Path) -> Option<package::PackageJ
     serde_json::from_str(&content).ok()
 }
 
-/// Nodes reachable from the roots without passing through an optional dependency.
+/// Nodes reachable from the importers without passing through an optional dependency below them.
 fn required_nodes(graph: &ResolutionGraph) -> HashSet<NodeId> {
     let mut required = HashSet::new();
-    let mut pending: Vec<&NodeId> = graph.roots.iter().map(|root| &root.target).collect();
+    let mut pending: Vec<&NodeId> = graph
+        .importers
+        .values()
+        .flat_map(|importer| &importer.dependencies)
+        .filter_map(|edge| edge.target.package())
+        .collect();
     while let Some(id) = pending.pop() {
         if !required.insert(id.clone()) {
             continue;
@@ -218,7 +223,7 @@ fn required_nodes(graph: &ResolutionGraph) -> HashSet<NodeId> {
             node.dependencies
                 .iter()
                 .filter(|edge| edge.kind != DependencyKind::Optional)
-                .map(|edge| &edge.target),
+                .filter_map(|edge| edge.target.package()),
         );
     }
     required
@@ -249,7 +254,8 @@ fn depth_of<'g>(
     let depth = graph.nodes.get(id).map_or(0, |node| {
         node.dependencies
             .iter()
-            .map(|edge| depth_of(graph, &edge.target, depths, visiting) + 1)
+            .filter_map(|edge| edge.target.package())
+            .map(|target| depth_of(graph, target, depths, visiting) + 1)
             .max()
             .unwrap_or(0)
     });
@@ -294,7 +300,8 @@ pub async fn run_project_scripts(context: &Context, manifest: &package::PackageJ
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resolver::{Edge, ResolvedArtifact};
+    use lockfile::ROOT_IMPORTER;
+    use resolver::{Edge, EdgeTarget, GraphImporter, ResolvedArtifact};
 
     fn node(dependencies: &[(&str, DependencyKind)]) -> ResolvedNode {
         ResolvedNode {
@@ -313,7 +320,7 @@ mod tests {
                 .map(|(target, kind)| Edge {
                     name: target.to_string(),
                     spec: None,
-                    target: NodeId::new(target, "1.0.0"),
+                    target: EdgeTarget::Package(NodeId::new(target, "1.0.0")),
                     kind: *kind,
                 })
                 .collect(),
@@ -323,13 +330,18 @@ mod tests {
 
     fn graph() -> ResolutionGraph {
         let id = |name: &str| NodeId::new(name, "1.0.0");
-        ResolutionGraph {
-            roots: vec![Edge {
+        let importer = GraphImporter {
+            dir: "/work/app".into(),
+            manifest: serde_json::from_str("{}").unwrap(),
+            dependencies: vec![Edge {
                 name: "app".to_string(),
                 spec: None,
-                target: id("app"),
+                target: EdgeTarget::Package(id("app")),
                 kind: DependencyKind::Production,
             }],
+        };
+        ResolutionGraph {
+            importers: BTreeMap::from([(ROOT_IMPORTER.to_string(), importer)]),
             nodes: BTreeMap::from([
                 (
                     id("app"),
@@ -365,6 +377,28 @@ mod tests {
         assert!(depth("app") > depth("native"));
         assert!(depth("app") > depth("fsevents"));
         assert_eq!(depth("fsevents"), 0);
+    }
+
+    #[test]
+    fn test_links_between_importers_are_not_nodes() {
+        let mut graph = graph();
+        let link = || Edge {
+            name: "ui".to_string(),
+            spec: None,
+            target: EdgeTarget::Importer("packages/ui".to_string()),
+            kind: DependencyKind::Peer,
+        };
+        let expected_depths = dependency_depths(&graph);
+        let expected_required = required_nodes(&graph);
+        for importer in graph.importers.values_mut() {
+            importer.dependencies.push(link());
+        }
+        for node in graph.nodes.values_mut() {
+            node.dependencies.push(link());
+        }
+
+        assert_eq!(dependency_depths(&graph), expected_depths);
+        assert_eq!(required_nodes(&graph), expected_required);
     }
 
     #[test]

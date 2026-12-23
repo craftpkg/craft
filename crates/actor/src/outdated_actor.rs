@@ -1,5 +1,5 @@
 use contract::{Actor, Context, LockfileError, Result};
-use lockfile::Lockfile;
+use lockfile::{Lockfile, ROOT_IMPORTER};
 use package::{DependencySpec, InstallPackage, PackageJson};
 use resolver::Resolver;
 
@@ -26,7 +26,7 @@ impl Actor<()> for OutdatedActor {
 
     async fn run(&self) -> Result<()> {
         let package_json = PackageJson::from_file(&self.context.project_package_json()).await?;
-        let lockfile = Lockfile::load(&self.context.project)
+        let lockfile = Lockfile::load(&self.context.root)
             .await?
             .ok_or(LockfileError::Missing)?;
         let resolver = Resolver::new(&self.context);
@@ -92,7 +92,7 @@ pub(crate) fn with_requirement(spec: &str, requirement: &str) -> String {
 }
 
 fn locked_version(lockfile: &Lockfile, package: &InstallPackage) -> Option<String> {
-    let root = lockfile.root()?;
+    let root = lockfile.importer(ROOT_IMPORTER)?;
     let section = match package.section() {
         package::DependencySection::DevDependencies => &root.dev_dependencies,
         package::DependencySection::OptionalDependencies => &root.optional_dependencies,

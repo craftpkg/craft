@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use contract::{Context, Result};
-use lockfile::{LockedDependency, LockedSource, Lockfile};
+use lockfile::{LockedDependency, LockedSource, Lockfile, ROOT_IMPORTER};
 use package::{DependencySection, InstallPackage, PackageJson};
-use pipeline::{INSTALLED_STATE, ScriptPolicy, VIRTUAL_STORE_DIR, lockfile_from_graph};
+use pipeline::{INSTALLED_STATE, ScriptPolicy, Specifiers, VIRTUAL_STORE_DIR, lockfile_from_graph};
 use resolver::ResolutionGraph;
 
 use crate::install_actor::manifest_packages;
@@ -19,11 +19,11 @@ pub(crate) struct InstallMode<'a> {
 pub(crate) async fn save_lockfile(
     context: &Context,
     graph: &ResolutionGraph,
-    specifiers: &HashMap<String, String>,
+    specifiers: &Specifiers,
     mode: &InstallMode<'_>,
 ) -> Result<Lockfile> {
-    let lockfile = lockfile_from_graph(graph, specifiers, &context.project);
-    lockfile.save(&context.project).await?;
+    let lockfile = lockfile_from_graph(graph, specifiers, &context.root);
+    lockfile.save(&context.root).await?;
     mark_installed(context, &lockfile, mode).await?;
     Ok(lockfile)
 }
@@ -132,7 +132,7 @@ fn locked_section(
     lockfile: &Lockfile,
     section: DependencySection,
 ) -> Option<&BTreeMap<String, LockedDependency>> {
-    let root = lockfile.root()?;
+    let root = lockfile.importer(ROOT_IMPORTER)?;
     match section {
         DependencySection::Dependencies => Some(&root.dependencies),
         DependencySection::DevDependencies => Some(&root.dev_dependencies),
@@ -154,7 +154,7 @@ fn locked_entry<'a>(
 /// entirely.
 fn installed_state_path(context: &Context) -> std::path::PathBuf {
     context
-        .project_node_modules()
+        .root_node_modules()
         .join(VIRTUAL_STORE_DIR)
         .join(INSTALLED_STATE)
 }

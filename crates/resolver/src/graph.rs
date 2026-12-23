@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
+use std::path::PathBuf;
 
 use contract::Result;
+use package::PackageJson;
 
 use crate::ResolvedArtifact;
 
@@ -12,6 +14,11 @@ pub struct NodeId(String);
 impl NodeId {
     pub fn new(name: &str, version: &str) -> Self {
         Self(format!("{name}@{version}"))
+    }
+
+    /// Stands for the workspace package in `dir` where an instance id names a peer it provides.
+    pub fn workspace(name: &str, dir: &str) -> Self {
+        Self(format!("{name}@workspace:{dir}"))
     }
 
     /// The id of this package resolved with `peers`, as `<id>_<peer id>_<peer id>…` in peer-name
@@ -41,13 +48,30 @@ pub enum DependencyKind {
     Optional,
 }
 
-/// A dependency as its dependent declared it, and the node it resolved to.
+/// What a dependency resolved to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EdgeTarget {
+    Package(NodeId),
+    /// Another package of the workspace, by its importer id.
+    Importer(String),
+}
+
+impl EdgeTarget {
+    pub fn package(&self) -> Option<&NodeId> {
+        match self {
+            Self::Package(id) => Some(id),
+            Self::Importer(_) => None,
+        }
+    }
+}
+
+/// A dependency as its dependent declared it, and what it resolved to.
 #[derive(Debug, Clone)]
 pub struct Edge {
     /// The name the dependent requires it by — the alias for `npm:` specs.
     pub name: String,
     pub spec: Option<String>,
-    pub target: NodeId,
+    pub target: EdgeTarget,
     pub kind: DependencyKind,
 }
 
@@ -69,23 +93,29 @@ pub struct PeerDependency {
     pub candidate: Option<NodeId>,
 }
 
-/// The full dependency tree of an install: the project's own dependencies (`roots`) and every
+/// A package being installed for: the project itself, or one package of a workspace.
+#[derive(Debug, Clone)]
+pub struct GraphImporter {
+    /// Absolute.
+    pub dir: PathBuf,
+    pub manifest: PackageJson,
+    pub dependencies: Vec<Edge>,
+}
+
+/// The full dependency tree of an install: the importers with their own dependencies, and every
 /// package version they pull in, each listing the edges to its own dependencies.
 #[derive(Debug, Clone, Default)]
 pub struct ResolutionGraph {
-    pub roots: Vec<Edge>,
+    /// Keyed by directory relative to the workspace root; `.` is the root, or a lone project.
+    pub importers: BTreeMap<String, GraphImporter>,
     pub nodes: BTreeMap<NodeId, ResolvedNode>,
 }
 
 impl ResolutionGraph {
-    pub fn target(&self, edge: &Edge) -> Result<&ResolvedNode> {
-        self.nodes.get(&edge.target).ok_or_else(|| {
-            anyhow::anyhow!(
-                "{} resolved to {}, which is missing from the resolution graph",
-                edge.name,
-                edge.target
-            )
-        })
+    pub fn node(&self, id: &NodeId) -> Result<&ResolvedNode> {
+        self.nodes
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("{id} is missing from the resolution graph"))
     }
 }
 
@@ -113,20 +143,30 @@ mod tests {
     }
 
     #[test]
-    fn test_target_of_missing_node_is_an_error() {
-        let graph = ResolutionGraph::default();
-        let edge = Edge {
-            name: "ms".to_string(),
-            spec: Some("^2.0.0".to_string()),
-            target: NodeId::new("ms", "2.1.3"),
-            kind: DependencyKind::Production,
-        };
+    fn test_workspace_node_id_names_the_directory() {
+        let ui = NodeId::workspace("@acme/ui", "packages/ui");
+        assert_eq!(ui.to_string(), "@acme/ui@workspace:packages/ui");
+    }
 
-        let error = graph.target(&edge).unwrap_err();
+    #[test]
+    fn test_only_package_targets_have_a_node() {
+        let ms = NodeId::new("ms", "2.1.3");
+        assert_eq!(EdgeTarget::Package(ms.clone()).package(), Some(&ms));
+        assert_eq!(
+            EdgeTarget::Importer("packages/ui".to_string()).package(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_a_missing_node_is_an_error() {
+        let graph = ResolutionGraph::default();
+
+        let error = graph.node(&NodeId::new("ms", "2.1.3")).unwrap_err();
 
         assert_eq!(
             error.to_string(),
-            "ms resolved to ms@2.1.3, which is missing from the resolution graph"
+            "ms@2.1.3 is missing from the resolution graph"
         );
     }
 }

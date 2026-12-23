@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use contract::{Actor, Context, LockfileError, Result};
-use lockfile::{LockedDependency, LockedPackage, Lockfile};
+use lockfile::{LockedDependency, LockedPackage, Lockfile, ROOT_IMPORTER};
 
 /// How many dependency chains `craft why` prints per version before summarizing the rest.
 const MAX_PATHS_PER_VERSION: usize = 10;
@@ -26,7 +26,7 @@ impl Actor<InspectPayload> for InspectActor {
     }
 
     async fn run(&self) -> Result<()> {
-        let lockfile = Lockfile::load(&self.context.project)
+        let lockfile = Lockfile::load(&self.context.root)
             .await?
             .ok_or(LockfileError::Missing)?;
         let lines = match &self.payload {
@@ -210,7 +210,7 @@ fn children(package: &LockedPackage) -> Vec<(&String, &String, Option<&'static s
 }
 
 fn sections(lockfile: &Lockfile) -> Vec<(&'static str, Vec<(&String, &String)>)> {
-    let Some(root) = lockfile.root() else {
+    let Some(root) = lockfile.importer(ROOT_IMPORTER) else {
         return Vec::new();
     };
     vec![
@@ -241,7 +241,7 @@ fn describe(lockfile: &Lockfile, name: &str, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lockfile::{Importer, LockedSource, ROOT_IMPORTER};
+    use lockfile::{Importer, LockedSource};
 
     fn lockfile() -> Lockfile {
         let registry = |name: &str| LockedSource::Registry {

@@ -130,6 +130,11 @@ impl Context {
         self.project.join("node_modules")
     }
 
+    /// Where the virtual store lives, shared by every package of a workspace.
+    pub fn root_node_modules(&self) -> PathBuf {
+        self.root.join("node_modules")
+    }
+
     pub fn project_package_json(&self) -> PathBuf {
         self.project.join("package.json")
     }
@@ -230,6 +235,25 @@ mod tests {
         assert_eq!(
             context.legacy_cache_dir(),
             PathBuf::from("/home/me/.craft/packages")
+        );
+    }
+
+    #[test]
+    fn test_root_node_modules_belong_to_the_workspace_root() {
+        let location = Location {
+            invocation_dir: "/work/repo/apps/web".into(),
+            project: "/work/repo/apps/web".into(),
+            root: "/work/repo".into(),
+        };
+        let context = Context::at(location, "/home/me/.craft".into(), false);
+
+        assert_eq!(
+            context.root_node_modules(),
+            PathBuf::from("/work/repo/node_modules")
+        );
+        assert_eq!(
+            context.project_node_modules(),
+            PathBuf::from("/work/repo/apps/web/node_modules")
         );
     }
 

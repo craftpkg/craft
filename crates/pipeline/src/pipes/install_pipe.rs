@@ -8,8 +8,8 @@ use futures::stream::{self, StreamExt};
 use lockfile::Lockfile;
 use package::{DependencySpec, InstallPackage, PackageJson};
 use resolver::{
-    ArtifactSource, DependencyKind, Edge, NodeId, PeerDependency, ResolutionGraph,
-    ResolvedArtifact, ResolvedNode, Resolver,
+    ArtifactSource, DependencyKind, Edge, EdgeTarget, GraphImporter, NodeId, PeerDependency,
+    ResolutionGraph, ResolvedArtifact, ResolvedNode, Resolver,
 };
 
 use super::peers::resolve_peers;
@@ -20,8 +20,19 @@ const DEPENDENCY_CONCURRENCY: usize = 10;
 
 type RequestSlot = Arc<Mutex<Option<NodeId>>>;
 
+/// One package to install for, and the direct dependencies to resolve for it.
+#[derive(Debug, Clone)]
+pub struct ImporterRequest {
+    /// Its directory relative to the workspace root, `.` for the root itself.
+    pub id: String,
+    /// The same directory as an absolute path.
+    pub dir: PathBuf,
+    pub manifest: PackageJson,
+    pub packages: Vec<InstallPackage>,
+}
+
 pub struct InstallPipe {
-    packages: Vec<InstallPackage>,
+    importers: Vec<ImporterRequest>,
     context: Context,
     resolver: Resolver,
     // One slot per distinct name + spec; it holds the node that request resolved to.
@@ -32,9 +43,9 @@ pub struct InstallPipe {
 }
 
 impl InstallPipe {
-    pub fn new(context: &Context, packages: Vec<InstallPackage>) -> Self {
+    pub fn new(context: &Context, importers: Vec<ImporterRequest>) -> Self {
         Self {
-            packages,
+            importers,
             context: context.clone(),
             resolver: Resolver::new(context),
             requests: Mutex::new(HashMap::new()),
@@ -263,7 +274,7 @@ impl InstallPipe {
                 Ok(Some(Edge {
                     name,
                     spec: Some(spec),
-                    target,
+                    target: EdgeTarget::Package(target),
                     kind,
                 }))
             })
@@ -284,10 +295,17 @@ impl InstallPipe {
 
 impl Pipeline<ResolutionGraph> for InstallPipe {
     async fn run(&self) -> Result<ResolutionGraph> {
-        debug::trace!("Installing packages: {pkgs:?}", pkgs = self.packages);
+        debug::trace!("Installing packages: {:?}", self.importers);
 
         // Clone packages to avoid lifetime issues with async closures
-        let packages = self.packages.clone();
+        let requests: Vec<(String, InstallPackage)> = self
+            .importers
+            .iter()
+            .flat_map(|importer| {
+                let packages = importer.packages.iter().cloned();
+                packages.map(|package| (importer.id.clone(), package))
+            })
+            .collect();
 
         // Calculate concurrency limit: CPU cores * 2, with a minimum of 2
         let concurrency = std::thread::available_parallelism()
@@ -300,8 +318,8 @@ impl Pipeline<ResolutionGraph> for InstallPipe {
             concurrency
         );
 
-        let results: Vec<Result<Option<Edge>>> = stream::iter(packages)
-            .map(|package| async move {
+        let results: Vec<Result<Option<(String, Edge)>>> = stream::iter(requests)
+            .map(|(importer_id, package)| async move {
                 let target = match self.resolve_package(&package, &[]).await {
                     Ok(target) => target,
                     Err(error) if package.is_optional => {
@@ -319,29 +337,39 @@ impl Pipeline<ResolutionGraph> for InstallPipe {
                 } else {
                     DependencyKind::Production
                 };
-                Ok(Some(Edge {
+                let edge = Edge {
                     name: package.name,
                     spec: package.version,
-                    target,
+                    target: EdgeTarget::Package(target),
                     kind,
-                }))
+                };
+                Ok(Some((importer_id, edge)))
             })
             .buffered(concurrency)
             .collect()
             .await;
 
-        let mut roots: Vec<Edge> = results
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect();
+        let edges = results.into_iter().collect::<Result<Vec<_>>>()?;
         let nodes = self.nodes.lock().await.clone();
-        for root in &mut roots {
-            name_bare_location(root, &nodes);
+        let mut dependencies: HashMap<String, Vec<Edge>> = HashMap::new();
+        for (importer_id, mut edge) in edges.into_iter().flatten() {
+            name_bare_location(&mut edge, &nodes);
+            dependencies.entry(importer_id).or_default().push(edge);
         }
+        let importers = self
+            .importers
+            .iter()
+            .map(|importer| {
+                let graph_importer = GraphImporter {
+                    dir: importer.dir.clone(),
+                    manifest: importer.manifest.clone(),
+                    dependencies: dependencies.remove(&importer.id).unwrap_or_default(),
+                };
+                (importer.id.clone(), graph_importer)
+            })
+            .collect();
 
-        let resolved = resolve_peers(&ResolutionGraph { roots, nodes });
+        let resolved = resolve_peers(&ResolutionGraph { importers, nodes });
         for warning in &resolved.warnings {
             self.context.reporter.warn(warning);
         }
@@ -371,19 +399,20 @@ fn dependency_base_dir(artifact: &ResolvedArtifact, context: &Context) -> PathBu
     }
 }
 
-/// `craft add ./libs/x` requests the path itself; the root is named after the package found
-/// there and keeps the location as its spec.
-fn name_bare_location(root: &mut Edge, nodes: &BTreeMap<NodeId, ResolvedNode>) {
-    if root.spec.is_some() {
+/// `craft add ./libs/x` requests the path itself; the dependency is named after the package
+/// found there and keeps the location as its spec.
+fn name_bare_location(edge: &mut Edge, nodes: &BTreeMap<NodeId, ResolvedNode>) {
+    if edge.spec.is_some() {
         return;
     }
-    let location = DependencySpec::parse(&root.name, None)
+    let location = DependencySpec::parse(&edge.name, None)
         .ok()
         .and_then(|spec| spec.location_spec());
-    let (Some(location), Some(node)) = (location, nodes.get(&root.target)) else {
+    let node = edge.target.package().and_then(|id| nodes.get(id));
+    let (Some(location), Some(node)) = (location, node) else {
         return;
     };
 
-    root.name = node.artifact.name.clone();
-    root.spec = Some(location);
+    edge.name = node.artifact.name.clone();
+    edge.spec = Some(location);
 }

@@ -6,37 +6,54 @@ use tokio::fs;
 
 use super::virtual_store::{HOIST_DIR, INSTALLED_STATE, VIRTUAL_STORE_DIR};
 
+/// What an importer's `node_modules` keeps at its top level.
+pub(crate) struct KeptLinks {
+    pub node_modules: PathBuf,
+    pub names: HashSet<String>,
+}
+
 /// Removes what the project no longer uses from `node_modules`: every virtual store entry no
 /// top-level link reaches, and links left dangling by that.
 pub async fn prune_node_modules(node_modules: &Path) -> io::Result<()> {
     let virtual_store = node_modules.join(VIRTUAL_STORE_DIR);
     let reachable = reachable_entries(node_modules, &virtual_store).await?;
-    remove_entries_outside(node_modules, &reachable).await
+    remove_unused(&virtual_store, &[node_modules], &reachable).await
 }
 
-/// Removes what `node_modules` holds beyond a graph just linked into it: top-level links to
-/// packages outside `roots`, virtual store entries outside `entries`, and links left dangling by
-/// those removals. Only symlinks craft could have made are removed at the top level; dot entries
+/// Removes what is left over beyond a graph just linked: each importer's top-level links to
+/// packages outside its `names`, virtual store entries outside `entries`, and links left dangling
+/// by those removals. Only symlinks craft could have made are removed at the top level; dot entries
 /// such as `.cache` and real directories are left alone.
 pub(crate) async fn prune_to_graph(
-    node_modules: &Path,
-    roots: &HashSet<String>,
+    root_node_modules: &Path,
+    importers: &[KeptLinks],
     entries: &HashSet<String>,
 ) -> io::Result<()> {
-    for (name, path) in package_entries(node_modules).await? {
-        let is_kept = roots.contains(&name);
-        if !is_kept && fs::symlink_metadata(&path).await?.is_symlink() {
-            debug::info!("Pruning {}", name);
-            fsutil::remove_entry(&path).await?;
+    for importer in importers {
+        for (name, path) in package_entries(&importer.node_modules).await? {
+            let is_kept = importer.names.contains(&name);
+            if !is_kept && fs::symlink_metadata(&path).await?.is_symlink() {
+                debug::info!("Pruning {}", name);
+                fsutil::remove_entry(&path).await?;
+            }
         }
     }
-    remove_entries_outside(node_modules, entries).await
+    let virtual_store = root_node_modules.join(VIRTUAL_STORE_DIR);
+    let importer_dirs: Vec<&Path> = importers
+        .iter()
+        .map(|importer| importer.node_modules.as_path())
+        .collect();
+    remove_unused(&virtual_store, &importer_dirs, entries).await
 }
 
-/// Removes every virtual store entry not in `kept`, then the links left dangling.
-async fn remove_entries_outside(node_modules: &Path, kept: &HashSet<String>) -> io::Result<()> {
-    let virtual_store = node_modules.join(VIRTUAL_STORE_DIR);
-    let mut entries = match fs::read_dir(&virtual_store).await {
+/// Removes every virtual store entry not in `kept`, then the links left dangling in the store
+/// and in each importer's `node_modules`.
+async fn remove_unused(
+    virtual_store: &Path,
+    importers: &[&Path],
+    kept: &HashSet<String>,
+) -> io::Result<()> {
+    let mut entries = match fs::read_dir(virtual_store).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -53,10 +70,13 @@ async fn remove_entries_outside(node_modules: &Path, kept: &HashSet<String>) -> 
 
     let hoist_dir = virtual_store.join(HOIST_DIR);
     remove_dangling_links(&hoist_dir).await?;
-    remove_dangling_bins(&node_modules.join(".bin")).await?;
-    remove_dangling_links(node_modules).await?;
     remove_empty_scopes(&hoist_dir).await?;
-    remove_empty_scopes(node_modules).await
+    for node_modules in importers {
+        remove_dangling_bins(&node_modules.join(".bin")).await?;
+        remove_dangling_links(node_modules).await?;
+        remove_empty_scopes(node_modules).await?;
+    }
+    Ok(())
 }
 
 /// Virtual store entries reachable from the top-level links, following each entry's own
@@ -212,10 +232,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let node_modules = dir.path().join("node_modules");
         layout(&node_modules);
-        let roots = HashSet::from(["a".to_string()]);
+        let kept = KeptLinks {
+            node_modules: node_modules.clone(),
+            names: HashSet::from(["a".to_string()]),
+        };
         let entries = HashSet::from(["a@1.0.0".to_string(), "c@1.0.0".to_string()]);
 
-        prune_to_graph(&node_modules, &roots, &entries)
+        prune_to_graph(&node_modules, &[kept], &entries)
             .await
             .unwrap();
 
@@ -238,7 +261,11 @@ mod tests {
         std::fs::create_dir_all(node_modules.join(".bin")).unwrap();
         symlink("../a/cli.js", node_modules.join(".bin/a")).unwrap();
 
-        prune_to_graph(&node_modules, &HashSet::new(), &HashSet::new())
+        let kept = KeptLinks {
+            node_modules: node_modules.clone(),
+            names: HashSet::new(),
+        };
+        prune_to_graph(&node_modules, &[kept], &HashSet::new())
             .await
             .unwrap();
 

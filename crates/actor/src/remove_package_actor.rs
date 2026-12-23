@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use contract::{Actor, Context, Result};
-use lockfile::Lockfile;
+use lockfile::{Lockfile, ROOT_IMPORTER};
 use package::{DependencySection, PackageJson, ProjectManifest};
 use pipeline::prune_node_modules;
 
@@ -76,14 +76,14 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
 impl RemovePackageActor {
     /// Drops the packages and whatever only they needed from `craft.lock`, without resolving.
     async fn remove_from_lockfile(&self) -> Result<()> {
-        let Some(mut lockfile) = Lockfile::load(&self.context.project).await? else {
+        let Some(mut lockfile) = Lockfile::load(&self.context.root).await? else {
             return Ok(());
         };
         let before = lockfile.clone();
         for package_name in &self.payload.packages {
-            lockfile.remove_dependency(package_name);
+            lockfile.remove_dependency(ROOT_IMPORTER, package_name);
         }
-        lockfile.save(&self.context.project).await?;
+        lockfile.save(&self.context.root).await?;
         let package_json = PackageJson::from_file(&self.context.project_package_json()).await?;
         let policy = script_policy(&package_json, false);
         let mode = InstallMode {

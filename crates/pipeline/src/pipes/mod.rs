@@ -7,9 +7,9 @@ mod peers;
 mod prune;
 mod virtual_store;
 
-pub use install_pipe::InstallPipe;
+pub use install_pipe::{ImporterRequest, InstallPipe};
 pub use lifecycle::{LifecyclePipe, LifecycleReport, ScriptPolicy, run_project_scripts};
 pub use linker_pipe::LinkerPipe;
-pub use lock::lockfile_from_graph;
+pub use lock::{Specifiers, lockfile_from_graph};
 pub use prune::prune_node_modules;
 pub use virtual_store::{INSTALLED_STATE, VIRTUAL_STORE_DIR};

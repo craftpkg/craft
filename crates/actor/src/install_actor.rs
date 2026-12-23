@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use contract::{Actor, Context, LockfileError, Pipeline, Result};
-use lockfile::Lockfile;
+use lockfile::{Lockfile, ROOT_IMPORTER};
 use package::{InstallPackage, PackageJson};
-use pipeline::{InstallPipe, LinkerPipe};
+use pipeline::{ImporterRequest, InstallPipe, LinkerPipe, Specifiers};
 
 use crate::lock_state::{
     InstallMode, is_up_to_date, lock_differences, mark_installed, save_lockfile,
@@ -41,7 +41,7 @@ impl Actor<InstallOptions> for InstallActor {
             fsutil::remove_entry(&self.context.project_node_modules()).await?;
         }
         let package_json = PackageJson::from_file(&self.context.project_package_json()).await?;
-        let lockfile = Lockfile::load(&self.context.project).await?;
+        let lockfile = Lockfile::load(&self.context.root).await?;
         let policy = script_policy(&package_json, self.options.ignore_scripts);
         let mode = InstallMode {
             policy: &policy,
@@ -63,7 +63,8 @@ impl Actor<InstallOptions> for InstallActor {
             .collect();
         debug::trace!("Installing packages from package.json: {packages:?}");
 
-        let mut pipe = InstallPipe::new(&self.context, packages).with_lockfile(lockfile.as_ref());
+        let importers = vec![project_importer(&self.context, &package_json, packages)];
+        let mut pipe = InstallPipe::new(&self.context, importers).with_lockfile(lockfile.as_ref());
         if is_frozen {
             pipe = pipe.frozen();
         }
@@ -78,7 +79,7 @@ impl Actor<InstallOptions> for InstallActor {
                 lockfile.clone()
             }
             None => {
-                let specifiers = manifest_specifiers(&package_json);
+                let specifiers = project_specifiers(manifest_specifiers(&package_json));
                 save_lockfile(&self.context, &graph, &specifiers, &mode).await?
             }
         };
@@ -105,6 +106,24 @@ fn ensure_lockfile_matches(lockfile: Option<&Lockfile>, package_json: &PackageJs
         return Ok(());
     }
     Err(LockfileError::OutOfDate { differences }.into())
+}
+
+/// The project as the only importer, asking for `packages`.
+pub(crate) fn project_importer(
+    context: &Context,
+    package_json: &PackageJson,
+    packages: Vec<InstallPackage>,
+) -> ImporterRequest {
+    ImporterRequest {
+        id: ROOT_IMPORTER.to_string(),
+        dir: context.project.clone(),
+        manifest: package_json.clone(),
+        packages,
+    }
+}
+
+pub(crate) fn project_specifiers(specifiers: HashMap<String, String>) -> Specifiers {
+    Specifiers::from([(ROOT_IMPORTER.to_string(), specifiers)])
 }
 
 /// Each declared dependency's spec as package.json lists it.

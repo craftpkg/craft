@@ -4,21 +4,24 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use contract::{Context, Pipeline, PlatformError, Result};
 use futures::stream::{self, StreamExt};
+use lockfile::ROOT_IMPORTER;
 use node_semver::Version;
-use resolver::{ArtifactSource, DependencyKind, Edge, NodeId, ResolutionGraph, ResolvedNode};
+use resolver::{
+    ArtifactSource, DependencyKind, Edge, EdgeTarget, NodeId, ResolutionGraph, ResolvedNode,
+};
 
 use super::bins::package_bins;
-use super::prune::prune_to_graph;
+use super::prune::{KeptLinks, prune_to_graph};
 use super::virtual_store::{VirtualStore, entry_name};
 
 const LINK_CONCURRENCY: usize = 16;
 const COPY_EXCLUDED: [&str; 2] = ["node_modules", ".git"];
 
-/// Lays the graph out under the project's `node_modules`: every package in the virtual store
+/// Lays the graph out: every package in the virtual store of the root's `node_modules`
 /// (`.craft/<entry>/node_modules/<name>`) with its dependencies linked beside it, every package
-/// name hoisted once into `.craft/node_modules`, and the project's own dependencies linked at
-/// the top. Whatever the graph no longer contains is pruned. Nothing outside the project is
-/// written.
+/// name hoisted once into `.craft/node_modules`, and each importer's own dependencies linked at
+/// the top of its `node_modules`. Whatever the graph no longer contains is pruned. Nothing
+/// outside the project or workspace is written.
 pub struct LinkerPipe {
     context: Context,
     graph: ResolutionGraph,
@@ -28,7 +31,7 @@ pub struct LinkerPipe {
 impl LinkerPipe {
     pub fn new(context: &Context, graph: ResolutionGraph) -> Self {
         Self {
-            store: VirtualStore::new(&context.project_node_modules()),
+            store: VirtualStore::new(&context.root_node_modules()),
             context: context.clone(),
             graph,
         }
@@ -83,47 +86,56 @@ impl LinkerPipe {
         self.link_bins(&node.dependencies, &modules_dir).await
     }
 
-    /// Links `<modules_dir>/<edge.name>` to the package the edge resolved to.
+    /// Links `<modules_dir>/<edge.name>` to what the edge resolved to.
     async fn link_edge(&self, edge: &Edge, modules_dir: &Path) -> Result<()> {
-        let package_dir = self.target_dir(edge)?;
+        let package_dir = self.target_dir(&edge.target)?;
         self.link_dir(&package_dir, &modules_dir.join(&edge.name))
             .await
     }
 
-    /// Hoists one package per name into `.craft/node_modules`: the project's own dependency
-    /// when it has one, otherwise the highest version in the graph.
+    /// Hoists one package per name into `.craft/node_modules`: the root's own dependency when it
+    /// has one, otherwise the highest version in the graph.
     async fn hoist(&self) -> Result<()> {
-        let mut hoisted: BTreeMap<&str, &Edge> = BTreeMap::new();
-        for root in &self.graph.roots {
-            hoisted.entry(&root.name).or_insert(root);
+        let mut hoisted: BTreeMap<&str, &NodeId> = BTreeMap::new();
+        let root_dependencies = self
+            .graph
+            .importers
+            .get(ROOT_IMPORTER)
+            .into_iter()
+            .flat_map(|root| &root.dependencies);
+        for edge in root_dependencies {
+            if let Some(id) = edge.target.package() {
+                hoisted.entry(&edge.name).or_insert(id);
+            }
         }
         let root_names: Vec<&str> = hoisted.keys().copied().collect();
 
         for node in self.graph.nodes.values() {
             for edge in &node.dependencies {
+                let Some(id) = edge.target.package() else {
+                    continue;
+                };
                 let is_root_name = root_names.contains(&edge.name.as_str());
                 if is_root_name {
                     continue;
                 }
                 let is_newer = match hoisted.get(edge.name.as_str()) {
-                    Some(current) => self.version_of(edge) > self.version_of(current),
+                    Some(current) => self.version_of(id) > self.version_of(current),
                     None => true,
                 };
                 if is_newer {
-                    hoisted.insert(&edge.name, edge);
+                    hoisted.insert(&edge.name, id);
                 }
             }
         }
 
         let hoist_dir = &self.store.hoist_dir();
-        let installed = hoisted.into_iter().filter(|(_, edge)| {
-            self.graph
-                .target(edge)
-                .is_ok_and(|node| self.supports(node))
-        });
+        let installed = hoisted
+            .into_iter()
+            .filter(|(_, id)| self.graph.node(id).is_ok_and(|node| self.supports(node)));
         let links: Vec<_> = installed
-            .map(|(name, edge)| async move {
-                let package_dir = self.target_dir(edge)?;
+            .map(|(name, id)| async move {
+                let package_dir = self.package_dir(id)?;
                 self.link_dir(&package_dir, &hoist_dir.join(name)).await
             })
             .collect();
@@ -139,7 +151,10 @@ impl LinkerPipe {
         let mut owners: HashMap<String, &str> = HashMap::new();
 
         for edge in edges {
-            let target = self.graph.target(edge)?;
+            let Some(id) = edge.target.package() else {
+                continue;
+            };
+            let target = self.graph.node(id)?;
             if !self.supports(target) {
                 continue;
             }
@@ -174,35 +189,49 @@ impl LinkerPipe {
     /// Whether `edge`'s package is installed here: packages for other platforms are skipped,
     /// which is only allowed for optional dependencies.
     fn is_installable(&self, edge: &Edge, dependent: &str) -> Result<bool> {
-        let target = self.graph.target(edge)?;
-        if self.supports(target) {
+        let Some(id) = edge.target.package() else {
+            return Ok(true);
+        };
+        if self.supports(self.graph.node(id)?) {
             return Ok(true);
         }
         if edge.kind == DependencyKind::Optional {
             return Ok(false);
         }
         Err(PlatformError::Unsupported {
-            package: edge.target.to_string(),
+            package: id.to_string(),
             platform: self.context.platform.to_string(),
             dependent: dependent.to_string(),
         }
         .into())
     }
 
-    fn target_dir(&self, edge: &Edge) -> Result<PathBuf> {
-        let target = self.graph.target(edge)?;
-        Ok(self.store.package_dir(&edge.target, &target.artifact))
+    fn target_dir(&self, target: &EdgeTarget) -> Result<PathBuf> {
+        match target {
+            EdgeTarget::Package(id) => self.package_dir(id),
+            EdgeTarget::Importer(id) => {
+                let importer = self.graph.importers.get(id).with_context(|| {
+                    format!("workspace package {id} is missing from the resolution graph")
+                })?;
+                Ok(importer.dir.clone())
+            }
+        }
     }
 
-    fn version_of(&self, edge: &Edge) -> Option<Version> {
-        let artifact = &self.graph.nodes.get(&edge.target)?.artifact;
+    fn package_dir(&self, id: &NodeId) -> Result<PathBuf> {
+        let node = self.graph.node(id)?;
+        Ok(self.store.package_dir(id, &node.artifact))
+    }
+
+    fn version_of(&self, id: &NodeId) -> Option<Version> {
+        let artifact = &self.graph.nodes.get(id)?.artifact;
         Version::parse(&artifact.version).ok()
     }
 
-    /// Links within the project are relative, so the project can be moved; links to `link:`
-    /// targets elsewhere stay absolute.
+    /// Links into the root's `node_modules` are relative, so the project can be moved; links to
+    /// `link:` targets elsewhere stay absolute.
     async fn link_dir(&self, target: &Path, link: &Path) -> Result<()> {
-        let is_inside_node_modules = target.starts_with(self.context.project_node_modules());
+        let is_inside_node_modules = target.starts_with(self.context.root_node_modules());
         let link_target = if is_inside_node_modules {
             fsutil::relative_target(link, target)
         } else {
@@ -216,17 +245,30 @@ impl LinkerPipe {
 
 impl Pipeline<()> for LinkerPipe {
     async fn run(&self) -> Result<()> {
-        let node_modules = &self.context.project_node_modules();
-        let is_fresh = !node_modules.exists();
-        fsutil::ensure_dir(node_modules).await?;
+        let root_node_modules = &self.context.root_node_modules();
+        let is_store_fresh = !root_node_modules.exists();
+        let mut previously_linked = Vec::new();
+        for importer in self.graph.importers.values() {
+            let node_modules = importer.dir.join("node_modules");
+            if node_modules.exists() {
+                let names = importer.dependencies.iter().map(|edge| edge.name.clone());
+                previously_linked.push(KeptLinks {
+                    names: names.collect(),
+                    node_modules: node_modules.clone(),
+                });
+            }
+            fsutil::ensure_dir(&node_modules).await?;
+        }
         self.context
             .reporter
             .status(format!("Linking {} packages", self.graph.nodes.len()));
         let nodes = &self.graph.nodes;
-        let mut roots = Vec::new();
-        for root in &self.graph.roots {
-            if self.is_installable(root, "the project")? {
-                roots.push(root);
+        let mut direct_dependencies = Vec::new();
+        for importer in self.graph.importers.values() {
+            for edge in &importer.dependencies {
+                if self.is_installable(edge, "the project")? {
+                    direct_dependencies.push((edge, importer.dir.join("node_modules")));
+                }
             }
         }
 
@@ -238,14 +280,14 @@ impl Pipeline<()> for LinkerPipe {
             .iter()
             .map(|(id, node)| self.link_dependencies(id, node))
             .collect();
-        let root_links: Vec<_> = roots
+        let direct_links: Vec<_> = direct_dependencies
             .iter()
-            .map(|root| self.link_edge(root, node_modules))
+            .map(|(edge, node_modules)| self.link_edge(edge, node_modules))
             .collect();
         let links = async {
             run_all(dependency_links).await?;
             self.hoist().await?;
-            run_all(root_links).await
+            run_all(direct_links).await
         };
         // Imports are cloned one at a time by the filesystem, so links are made meanwhile.
         futures::try_join!(run_all(imports), links)?;
@@ -254,22 +296,20 @@ impl Pipeline<()> for LinkerPipe {
             .map(|(id, node)| self.link_dependency_bins(id, node))
             .collect();
         run_all(bins).await?;
-        self.link_bins(&self.graph.roots, node_modules).await?;
+        for importer in self.graph.importers.values() {
+            self.link_bins(&importer.dependencies, &importer.dir.join("node_modules"))
+                .await?;
+        }
 
-        if is_fresh {
+        let has_nothing_to_prune = is_store_fresh && previously_linked.is_empty();
+        if has_nothing_to_prune {
             return Ok(());
         }
-        let root_names: HashSet<String> = self
-            .graph
-            .roots
-            .iter()
-            .map(|root| root.name.clone())
-            .collect();
         let entries: HashSet<String> = nodes
             .iter()
             .map(|(id, node)| entry_name(id, &node.artifact))
             .collect();
-        prune_to_graph(node_modules, &root_names, &entries)
+        prune_to_graph(root_node_modules, &previously_linked, &entries)
             .await
             .context("failed to prune node_modules")
     }
@@ -286,7 +326,7 @@ async fn run_all(tasks: Vec<impl Future<Output = Result<()>>>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resolver::{DependencyKind, ResolvedArtifact};
+    use resolver::{DependencyKind, GraphImporter, ResolvedArtifact};
     use std::fs::File;
     use std::io::Write;
     use tempfile::tempdir;
@@ -336,13 +376,18 @@ mod tests {
         }
 
         let node_id = NodeId::new(pkg_name, pkg_version);
-        let graph = ResolutionGraph {
-            roots: vec![Edge {
+        let importer = GraphImporter {
+            dir: temp_cwd.path().to_path_buf(),
+            manifest: serde_json::from_str("{}")?,
+            dependencies: vec![Edge {
                 name: pkg_name.to_string(),
                 spec: Some(pkg_version.to_string()),
-                target: node_id.clone(),
+                target: EdgeTarget::Package(node_id.clone()),
                 kind: DependencyKind::Production,
             }],
+        };
+        let graph = ResolutionGraph {
+            importers: [(ROOT_IMPORTER.to_string(), importer)].into(),
             nodes: [(
                 node_id,
                 ResolvedNode {
@@ -372,6 +417,80 @@ mod tests {
             PathBuf::from("../test-pkg/cli.js")
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_links_and_prunes_every_importer() -> Result<()> {
+        let home = tempdir()?;
+        let repo = tempdir()?;
+        let context = Context::new(repo.path().into(), home.path().into(), false);
+        let importer = |dir: &str, dependencies: Vec<Edge>| GraphImporter {
+            dir: repo.path().join(dir),
+            manifest: serde_json::from_str("{}").unwrap(),
+            dependencies,
+        };
+        let edge = |name: &str, target: EdgeTarget| Edge {
+            name: name.to_string(),
+            spec: None,
+            target,
+            kind: DependencyKind::Production,
+        };
+        let artifact = ResolvedArtifact {
+            name: "ms".to_string(),
+            version: "2.1.3".to_string(),
+            source: ArtifactSource::Registry {
+                tarball_url: String::new(),
+            },
+            integrity: None,
+            platform: Default::default(),
+            package: None,
+        };
+        let package_dir = artifact.package_dir(&context);
+        fs::create_dir_all(&package_dir).await?;
+        fs::write(package_dir.join("package.json"), "{}").await?;
+        fs::create_dir_all(repo.path().join("packages/ui")).await?;
+
+        let ms = NodeId::new("ms", "2.1.3");
+        let web = vec![
+            edge("ms", EdgeTarget::Package(ms.clone())),
+            edge("ui", EdgeTarget::Importer("packages/ui".to_string())),
+        ];
+        let mut graph = ResolutionGraph {
+            importers: BTreeMap::from([
+                ("apps/web".to_string(), importer("apps/web", web)),
+                ("packages/ui".to_string(), importer("packages/ui", vec![])),
+            ]),
+            nodes: BTreeMap::from([(
+                ms,
+                ResolvedNode {
+                    artifact,
+                    dependencies: vec![],
+                    peers: vec![],
+                },
+            )]),
+        };
+        LinkerPipe::new(&context, graph.clone()).run().await?;
+
+        let web_modules = repo.path().join("apps/web/node_modules");
+        assert!(web_modules.join("ms/package.json").exists());
+        assert_eq!(
+            web_modules.join("ui").canonicalize()?,
+            repo.path().join("packages/ui").canonicalize()?
+        );
+        let store = repo.path().join("node_modules/.craft");
+        assert!(store.join("ms@2.1.3").exists());
+        assert!(!web_modules.join(".craft").exists());
+
+        graph
+            .importers
+            .insert("apps/web".to_string(), importer("apps/web", vec![]));
+        graph.nodes.clear();
+        LinkerPipe::new(&context, graph).run().await?;
+
+        assert!(!web_modules.join("ms").is_symlink());
+        assert!(!web_modules.join("ui").is_symlink());
+        assert!(!store.join("ms@2.1.3").exists());
         Ok(())
     }
 }

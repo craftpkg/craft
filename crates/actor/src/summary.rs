@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use contract::Context;
-use lockfile::Lockfile;
+use lockfile::{Lockfile, ROOT_IMPORTER};
 use resolver::ResolutionGraph;
 
 /// Prints how the project's own dependencies changed between two lockfiles:
@@ -65,7 +65,7 @@ impl DirectDependency {
 }
 
 fn direct_dependencies(lockfile: &Lockfile) -> BTreeMap<String, DirectDependency> {
-    let Some(root) = lockfile.root() else {
+    let Some(root) = lockfile.importer(ROOT_IMPORTER) else {
         return BTreeMap::new();
     };
     let sections = [

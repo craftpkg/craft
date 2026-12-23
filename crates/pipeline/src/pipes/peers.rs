@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use node_semver::{Range, Version};
-use resolver::{DependencyKind, Edge, NodeId, PeerDependency, ResolutionGraph, ResolvedNode};
+use resolver::{
+    DependencyKind, Edge, EdgeTarget, GraphImporter, NodeId, PeerDependency, ResolutionGraph,
+    ResolvedNode,
+};
 
 pub(crate) struct PeerResolution {
     pub graph: ResolutionGraph,
@@ -10,7 +13,7 @@ pub(crate) struct PeerResolution {
 
 /// Rewrites the graph so every package sees its peers. A package's peer resolves from its
 /// parent's `node_modules` — the parent's dependencies and the parent's own peers — falling back
-/// to the project's dependencies, and to the peer's own resolution when nobody provides it. A
+/// to the importer's dependencies, and to the peer's own resolution when nobody provides it. A
 /// package whose peers resolve differently in two places becomes two instances, identified as
 /// `<id>_<peer id>…`, so each gets its own virtual store entry.
 ///
@@ -23,26 +26,17 @@ pub(crate) fn resolve_peers(graph: &ResolutionGraph) -> PeerResolution {
         in_progress: HashSet::new(),
         resolving: HashSet::new(),
         warnings: BTreeSet::new(),
-        next_scope_id: 1,
+        next_scope_id: 0,
     };
-    let root_scope = Scope {
-        id: 0,
-        dependencies: &graph.roots,
-        peers: BTreeMap::new(),
-    };
-
-    let roots = graph
-        .roots
+    let importers = graph
+        .importers
         .iter()
-        .map(|root| Edge {
-            target: resolver.instance(&root_scope, &root_scope, root),
-            ..root.clone()
-        })
+        .map(|(id, importer)| (id.clone(), resolver.importer(importer)))
         .collect();
 
     PeerResolution {
         graph: ResolutionGraph {
-            roots,
+            importers,
             nodes: resolver.instances,
         },
         warnings: resolver.warnings.into_iter().collect(),
@@ -68,58 +62,96 @@ struct Scope<'g> {
 }
 
 impl<'g> PeerResolver<'g> {
-    /// The instance `edge` resolves to inside `scope`, building it (and everything below it) the
-    /// first time.
-    fn instance(&mut self, scope: &Scope<'g>, root_scope: &Scope<'g>, edge: &Edge) -> NodeId {
-        let Some(node) = self.source.nodes.get(&edge.target) else {
-            return edge.target.clone();
+    /// The importer with each dependency pointing at its instance, its own dependencies being
+    /// where packages below it find peers their parents don't provide.
+    fn importer(&mut self, importer: &'g GraphImporter) -> GraphImporter {
+        let scope = self.new_scope(&importer.dependencies, BTreeMap::new());
+        GraphImporter {
+            dir: importer.dir.clone(),
+            manifest: importer.manifest.clone(),
+            dependencies: self.instances_of(&scope, &scope),
+        }
+    }
+
+    fn new_scope(
+        &mut self,
+        dependencies: &'g [Edge],
+        peers: BTreeMap<String, NodeId>,
+    ) -> Scope<'g> {
+        let id = self.next_scope_id;
+        self.next_scope_id += 1;
+        Scope {
+            id,
+            dependencies,
+            peers,
+        }
+    }
+
+    /// The scope's dependencies, each pointing at its instance.
+    fn instances_of(&mut self, scope: &Scope<'g>, root_scope: &Scope<'g>) -> Vec<Edge> {
+        scope
+            .dependencies
+            .iter()
+            .map(|edge| {
+                let target = match &edge.target {
+                    EdgeTarget::Package(id) => {
+                        EdgeTarget::Package(self.instance(scope, root_scope, &edge.name, id))
+                    }
+                    EdgeTarget::Importer(_) => edge.target.clone(),
+                };
+                Edge {
+                    target,
+                    ..edge.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// The instance the package `source_id`, known as `name` inside `scope`, resolves to there,
+    /// building it (and everything below it) the first time.
+    fn instance(
+        &mut self,
+        scope: &Scope<'g>,
+        root_scope: &Scope<'g>,
+        name: &str,
+        source_id: &NodeId,
+    ) -> NodeId {
+        let Some(node) = self.source.nodes.get(source_id) else {
+            return source_id.clone();
         };
 
-        let key = (scope.id, edge.name.clone());
+        let key = (scope.id, name.to_string());
         let peers = if self.resolving.insert(key.clone()) {
-            let peers = self.resolve_node_peers(scope, root_scope, &edge.target, node);
+            let peers = self.resolve_node_peers(scope, root_scope, source_id, node);
             self.resolving.remove(&key);
             peers
         } else {
             BTreeMap::new()
         };
-        self.build(root_scope, edge, node, peers)
+        self.build(root_scope, source_id, node, peers)
     }
 
-    /// Creates the instance of `edge`'s package with `peers`, unless it already exists or is
+    /// Creates the instance of the package `source_id` with `peers`, unless it already exists or is
     /// being created further up the stack (a dependency cycle).
     fn build(
         &mut self,
         root_scope: &Scope<'g>,
-        edge: &Edge,
+        source_id: &NodeId,
         node: &'g ResolvedNode,
         peers: BTreeMap<String, NodeId>,
     ) -> NodeId {
-        let instance_id = edge.target.with_peers(peers.values());
+        let instance_id = source_id.with_peers(peers.values());
         let is_known = self.instances.contains_key(&instance_id);
         if is_known || !self.in_progress.insert(instance_id.clone()) {
             return instance_id;
         }
 
-        let child_scope = Scope {
-            id: self.next_scope_id,
-            dependencies: &node.dependencies,
-            peers: peers.clone(),
-        };
-        self.next_scope_id += 1;
-
-        let mut dependencies: Vec<Edge> = node
-            .dependencies
-            .iter()
-            .map(|dependency| Edge {
-                target: self.instance(&child_scope, root_scope, dependency),
-                ..dependency.clone()
-            })
-            .collect();
+        let child_scope = self.new_scope(&node.dependencies, peers.clone());
+        let mut dependencies = self.instances_of(&child_scope, root_scope);
         dependencies.extend(peers.into_iter().map(|(name, target)| Edge {
             name,
             spec: None,
-            target,
+            target: EdgeTarget::Package(target),
             kind: DependencyKind::Peer,
         }));
         dependencies.sort_by(|a, b| a.name.cmp(&b.name));
@@ -160,7 +192,7 @@ impl<'g> PeerResolver<'g> {
         resolved
     }
 
-    /// The parent's dependency or peer of that name, then the project's, then the peer's own
+    /// The parent's dependency or peer of that name, then the importer's, then the peer's own
     /// resolution (npm ≥ 7 installs missing peers); optional peers are only ever provided.
     /// Returns the peer's instance and version.
     fn resolve_peer(
@@ -176,22 +208,19 @@ impl<'g> PeerResolver<'g> {
             let provided = candidate_scope
                 .dependencies
                 .iter()
-                .find(|edge| edge.name == peer.name);
-            if let Some(edge) = provided {
-                let version = self.version_of(&edge.target)?;
-                return Some((self.instance(candidate_scope, root_scope, edge), version));
+                .find(|edge| edge.name == peer.name)
+                .and_then(|edge| edge.target.package());
+            if let Some(source_id) = provided {
+                let version = self.version_of(source_id)?;
+                let instance = self.instance(candidate_scope, root_scope, &peer.name, source_id);
+                return Some((instance, version));
             }
         }
 
-        let candidate = peer.candidate.clone()?;
-        let version = self.version_of(&candidate)?;
-        let edge = Edge {
-            name: peer.name.clone(),
-            spec: Some(peer.range.clone()),
-            target: candidate,
-            kind: DependencyKind::Peer,
-        };
-        Some((self.instance(scope, root_scope, &edge), version))
+        let candidate = peer.candidate.as_ref()?;
+        let version = self.version_of(candidate)?;
+        let instance = self.instance(scope, root_scope, &peer.name, candidate);
+        Some((instance, version))
     }
 
     /// The version behind a source node or an instance built from one.
@@ -220,6 +249,7 @@ impl<'g> PeerResolver<'g> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lockfile::ROOT_IMPORTER;
     use resolver::{ArtifactSource, ResolvedArtifact};
 
     struct GraphBuilder {
@@ -267,8 +297,18 @@ mod tests {
         }
 
         fn roots(mut self, roots: &[&str]) -> ResolutionGraph {
-            self.graph.roots = roots.iter().map(|target| edge(target)).collect();
             self.graph
+                .importers
+                .insert(ROOT_IMPORTER.to_string(), importer(roots));
+            self.graph
+        }
+    }
+
+    fn importer(dependencies: &[&str]) -> GraphImporter {
+        GraphImporter {
+            dir: "/work/app".into(),
+            manifest: serde_json::from_str("{}").unwrap(),
+            dependencies: dependencies.iter().map(|target| edge(target)).collect(),
         }
     }
 
@@ -281,7 +321,7 @@ mod tests {
         Edge {
             name: target.rsplit_once('@').unwrap().0.to_string(),
             spec: None,
-            target: node_id(target),
+            target: EdgeTarget::Package(node_id(target)),
             kind: DependencyKind::Production,
         }
     }
@@ -301,9 +341,16 @@ mod tests {
             .dependencies
             .iter()
             .find(|edge| edge.name == peer && edge.kind == DependencyKind::Peer)
+            .map(target_id)
             .unwrap_or_else(|| panic!("{id} has no peer {peer}"))
-            .target
-            .to_string()
+    }
+
+    fn target_id(edge: &Edge) -> String {
+        edge.target.package().unwrap().to_string()
+    }
+
+    fn root_dependencies(resolution: &PeerResolution) -> &[Edge] {
+        &resolution.graph.importers[ROOT_IMPORTER].dependencies
     }
 
     #[test]
@@ -320,7 +367,7 @@ mod tests {
         let resolution = resolve_peers(&graph);
 
         assert_eq!(
-            resolution.graph.roots[1].target.to_string(),
+            target_id(&root_dependencies(&resolution)[1]),
             "query@5.0.0_react@19.2.0"
         );
         assert_eq!(
@@ -359,7 +406,7 @@ mod tests {
             .iter()
             .find(|edge| edge.name == "lib")
             .unwrap();
-        assert_eq!(lib_of_a.target.to_string(), "lib@1.0.0_react@18.3.1");
+        assert_eq!(target_id(lib_of_a), "lib@1.0.0_react@18.3.1");
     }
 
     #[test]
@@ -390,6 +437,33 @@ mod tests {
     }
 
     #[test]
+    fn test_each_importer_provides_peers_to_its_own_dependencies() {
+        let packages = GraphBuilder::new()
+            .package("react@18.3.1", &[], &[])
+            .package("react@19.2.0", &[], &[])
+            .package("query@5.0.0", &[], &[("react", "*", Some("react@19.2.0"))]);
+        let graph = ResolutionGraph {
+            importers: BTreeMap::from([
+                (
+                    "apps/admin".to_string(),
+                    importer(&["react@19.2.0", "query@5.0.0"]),
+                ),
+                (
+                    "apps/web".to_string(),
+                    importer(&["react@18.3.1", "query@5.0.0"]),
+                ),
+            ]),
+            ..packages.graph
+        };
+
+        let resolution = resolve_peers(&graph);
+
+        let query_of = |id: &str| target_id(&resolution.graph.importers[id].dependencies[1]);
+        assert_eq!(query_of("apps/admin"), "query@5.0.0_react@19.2.0");
+        assert_eq!(query_of("apps/web"), "query@5.0.0_react@18.3.1");
+    }
+
+    #[test]
     fn test_unmet_peer_range_warns() {
         let graph = GraphBuilder::new()
             .package("react@17.0.2", &[], &[])
@@ -413,13 +487,14 @@ mod tests {
 
         let resolution = resolve_peers(&graph);
 
-        assert_eq!(resolution.graph.roots.len(), 2);
+        assert_eq!(root_dependencies(&resolution).len(), 2);
         let has_dangling_target = resolution
             .graph
             .nodes
             .values()
             .flat_map(|node| &node.dependencies)
-            .any(|edge| !resolution.graph.nodes.contains_key(&edge.target));
+            .filter_map(|edge| edge.target.package())
+            .any(|id| !resolution.graph.nodes.contains_key(id));
         assert!(!has_dangling_target);
     }
 }
