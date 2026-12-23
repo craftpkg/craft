@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use contract::{PackageError, Result, WorkspaceError};
 
-use super::locate::relative_dir;
+use super::locate::{declared_workspaces, relative_dir};
 use super::patterns::WorkspacePatterns;
 use crate::PackageJson;
 
@@ -46,21 +46,34 @@ impl Workspace {
             patterns: &patterns,
             visited: HashSet::from([canonical(root)]),
             found: Vec::new(),
+            nested: Vec::new(),
         };
         search.walk(root, &[])?;
-        for (dir, manifest) in search.found {
+        let Search { found, nested, .. } = search;
+        for (dir, manifest) in found {
             packages.insert(dir.clone(), WorkspacePackage { dir, manifest });
         }
 
-        let warnings = patterns
+        let nested_warnings = nested
+            .iter()
+            .filter(|dir| is_wanted(&patterns, dir))
+            .map(|dir| {
+                format!("{dir} is its own workspace; it and everything below it is skipped")
+            });
+        let missing_warnings = patterns
             .literal_dirs()
+            .filter(|dir| {
+                !nested
+                    .iter()
+                    .any(|workspace| Path::new(dir).starts_with(workspace))
+            })
             .filter(|dir| !packages.contains_key(*dir))
             .map(|dir| {
                 format!(
                     "workspaces pattern \"{dir}\" matches no package: {dir}/package.json is missing"
                 )
-            })
-            .collect();
+            });
+        let warnings = nested_warnings.chain(missing_warnings).collect();
         let by_name = index_names(&packages)?;
         Ok(Self {
             root: root.to_path_buf(),
@@ -108,6 +121,8 @@ struct Search<'a> {
     patterns: &'a WorkspacePatterns,
     visited: HashSet<PathBuf>,
     found: Vec<(String, PackageJson)>,
+    /// Directories with a `workspaces` field of their own.
+    nested: Vec<String>,
 }
 
 impl Search<'_> {
@@ -134,6 +149,10 @@ impl Search<'_> {
                 continue;
             }
             let child_dir = child_parts.join("/");
+            if declared_workspaces(&path).is_some() {
+                self.nested.push(child_dir);
+                continue;
+            }
             let is_package =
                 self.patterns.matches(&child_dir) && path.join("package.json").is_file();
             if is_package {
@@ -143,6 +162,14 @@ impl Search<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether a pattern matches `dir` or names a directory inside it.
+fn is_wanted(patterns: &WorkspacePatterns, dir: &str) -> bool {
+    patterns.matches(dir)
+        || patterns
+            .literal_dirs()
+            .any(|literal| Path::new(literal).starts_with(dir))
 }
 
 fn read_manifest(dir: &Path) -> Result<PackageJson> {
@@ -332,6 +359,47 @@ mod tests {
         assert_eq!(dir_containing("README.md").unwrap(), ".");
         assert_eq!(dir_containing("").unwrap(), ".");
         assert!(workspace.containing(Path::new("/elsewhere")).is_none());
+    }
+
+    #[test]
+    fn test_skips_a_nested_workspace_and_its_packages() {
+        let root = tempfile::tempdir().unwrap();
+        write_manifest(&root, ".", json!({ "workspaces": ["packages/**"] }));
+        write_manifest(&root, "packages/inner", json!({ "workspaces": ["libs/*"] }));
+        write_manifest(&root, "packages/inner/libs/x", json!({ "name": "x" }));
+
+        let workspace = Workspace::discover(root.path()).unwrap();
+
+        assert_eq!(dirs(&workspace), ["."]);
+        assert_eq!(workspace.warnings.len(), 1);
+        assert!(workspace.warnings[0].contains("packages/inner is its own workspace"));
+    }
+
+    #[test]
+    fn test_a_literal_pattern_naming_a_nested_workspace_warns_once() {
+        let root = tempfile::tempdir().unwrap();
+        write_manifest(&root, ".", json!({ "workspaces": ["tools/cli"] }));
+        write_manifest(&root, "tools/cli", json!({ "workspaces": [] }));
+
+        let workspace = Workspace::discover(root.path()).unwrap();
+
+        assert_eq!(dirs(&workspace), ["."]);
+        assert_eq!(workspace.warnings.len(), 1);
+        assert!(workspace.warnings[0].contains("tools/cli is its own workspace"));
+    }
+
+    #[test]
+    fn test_a_literal_pattern_inside_a_nested_workspace_names_that_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        write_manifest(&root, ".", json!({ "workspaces": ["tools/cli/libs/x"] }));
+        write_manifest(&root, "tools/cli", json!({ "workspaces": ["libs/*"] }));
+        write_manifest(&root, "tools/cli/libs/x", json!({ "name": "x" }));
+
+        let workspace = Workspace::discover(root.path()).unwrap();
+
+        assert_eq!(dirs(&workspace), ["."]);
+        assert_eq!(workspace.warnings.len(), 1);
+        assert!(workspace.warnings[0].contains("tools/cli is its own workspace"));
     }
 
     #[cfg(unix)]

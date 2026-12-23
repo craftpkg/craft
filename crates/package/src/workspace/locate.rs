@@ -36,7 +36,7 @@ fn workspace_root(project: &Path) -> Result<Option<PathBuf>> {
 
 /// An unreadable or invalid ancestor `package.json` declares nothing; commands report a broken
 /// manifest of their own project when they read it.
-fn declared_workspaces(dir: &Path) -> Option<Vec<String>> {
+pub(super) fn declared_workspaces(dir: &Path) -> Option<Vec<String>> {
     let content = std::fs::read_to_string(dir.join("package.json")).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&content).ok()?;
     patterns_from_field(manifest.get("workspaces")?)
