@@ -85,7 +85,7 @@ pub enum Commands {
         save: SaveFlags,
         #[command(flatten)]
         target: TargetFlags,
-        /// Install exactly what craft.lock records; fail if it is missing or out of date.
+        /// Install from craft.lock without changing it; fail if it is missing or out of date.
         /// On by default when the CI environment variable is set.
         #[arg(long)]
         frozen_lockfile: bool,
@@ -139,7 +139,7 @@ pub enum Commands {
     },
     /// Show every chain of dependencies that installs a package.
     Why { package: String },
-    /// Remove node_modules and install exactly what craft.lock records.
+    /// Remove node_modules and install from craft.lock, without changing it.
     Ci {
         /// Run no lifecycle scripts.
         #[arg(long)]

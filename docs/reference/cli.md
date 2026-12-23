@@ -22,7 +22,7 @@ craft [OPTIONS] [COMMAND]
 | [`dlx`](./dlx) | `x` | Run a package's bin without adding it to the project |
 | [`trust`](./trust) | | Allow packages to run install scripts, then install |
 | [`init`](./init) | | Create a `package.json` in the current directory |
-| [`ci`](./ci) | | Remove `node_modules` and install exactly what `craft.lock` records |
+| [`ci`](./ci) | | Remove `node_modules` and install from `craft.lock`, without changing it |
 | [`cache clean`](./cache) | | Remove every stored package and cached registry response |
 
 Any other word runs the script of that name, or else the dependency bin of that name: `craft build`, `craft vitest --run`. See [`craft run`](./run#scripts-and-bins).

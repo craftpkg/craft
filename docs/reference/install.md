@@ -12,7 +12,7 @@ Alias: `craft i`. `craft` with no command does the same.
 
 | Option | Does |
 | --- | --- |
-| `--frozen-lockfile` | Install exactly what `craft.lock` records; fail if it is missing or out of date. On by default when the `CI` environment variable is set. |
+| `--frozen-lockfile` | Install from `craft.lock` without changing it; fail if it is missing or out of date. On by default when the `CI` environment variable is set. |
 | `--production`, `--prod` | Leave `devDependencies` out |
 | `--ignore-scripts` | Run no lifecycle scripts |
 | `-D`, `--dev` | With package names: save to `devDependencies` |
@@ -38,7 +38,7 @@ In a [workspace](/guide/workspaces), it does this for every package, from any fo
 
 ```sh
 craft install                          # everything in package.json
-craft install --frozen-lockfile        # exactly what craft.lock says
+craft install --frozen-lockfile        # from craft.lock, without changing it
 craft install --production             # without devDependencies
 craft i react react-dom                # same as craft add react react-dom
 craft i -D vitest                      # same as craft add -D vitest
