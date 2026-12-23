@@ -14,6 +14,7 @@ craft add [OPTIONS] <PACKAGES>...
 | `-E`, `--exact` | Save the exact resolved version instead of a caret range |
 | `-O`, `--save-optional` | Save to `optionalDependencies` |
 | `-P`, `--save-peer` | Save to `peerDependencies`, and to `devDependencies` so it is installed for development |
+| `-w`, `--workspace-root` | Add to the workspace root's `package.json` instead of the current package's |
 | `--ignore-scripts` | Run no lifecycle scripts |
 
 Plus the [global options](./cli#global-options).
@@ -29,6 +30,8 @@ Plus the [global options](./cli#global-options).
 | `react-18@npm:react@^18` | `"react-18": "npm:react@^18.3.1"` |
 | `@acme/ui` | `"@acme/ui": "^2.0.0"` |
 | `./packages/ui` | `"ui": "file:packages/ui"`, named after the package found there |
+| `@acme/utils`, a [workspace](/guide/workspaces) member | `"@acme/utils": "workspace:^"` |
+| `@acme/utils@latest` | the registry's copy: a caret range, or `npm:@acme/utils@^1.2.0` when the range would link the member |
 | `github:vercel/ms#2.1.3` | as given |
 | `https://example.com/pkg.tgz` | as given |
 
@@ -44,6 +47,7 @@ See [Dependency sources](/guide/dependency-sources) for every form.
 - A package already in another section moves: `craft add -D react` takes `react` out of `dependencies`.
 - Entries are inserted in alphabetical order, and `package.json` keeps its indentation, key order and line endings.
 - The whole project is installed, so `node_modules` and `craft.lock` stay consistent.
+- In a workspace, `craft add` changes the package you are in and installs the whole workspace. At the root it warns, unless you pass `-w`. See [Workspaces](/guide/workspaces#add-dependencies).
 
 ## Examples
 

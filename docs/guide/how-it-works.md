@@ -21,7 +21,7 @@ A store entry is complete before it appears (it is extracted beside its final na
 
 ## The virtual store
 
-Each project gets its own `node_modules/.craft`, with one directory per package instance:
+Each project, or each [workspace](./workspaces), gets its own `node_modules/.craft`, with one directory per package instance:
 
 ```text
 node_modules/
@@ -67,6 +67,12 @@ A package used with different peers gets one instance per distinct peer set, nam
 node_modules/.craft/
 ├── react-redux@9.2.0_react@18.3.1/
 └── react-redux@9.2.0_react@19.1.0/
+```
+
+In a very rare case, packages need each other as dependencies and as peers in a circle that has no end. craft stops with an error that names them:
+
+```text
+error: these packages need each other as dependencies and as peers in a loop that never ends: p@1.0.0, q@1.0.0, x@1.0.0, y@1.0.0
 ```
 
 When a peer's version is outside the declared range, craft installs anyway and warns:

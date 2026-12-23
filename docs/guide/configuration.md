@@ -7,7 +7,7 @@ craft reads npm's configuration, so an existing `.npmrc` keeps working.
 Later sources override earlier ones:
 
 1. `~/.npmrc`, or the file `NPM_CONFIG_USERCONFIG` names;
-2. the project's `.npmrc`, next to `package.json`;
+2. the project's `.npmrc`, next to `package.json`. In a [workspace](./workspaces#one-npmrc), installs use the one at the root, and a member's `.npmrc` is ignored with a warning;
 3. `npm_config_*` environment variables, with `_` standing for `-` (`npm_config_fetch_retries=5`);
 4. command-line flags such as `--offline`.
 

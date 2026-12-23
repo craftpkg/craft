@@ -22,7 +22,7 @@ craft is a package manager for Node.js projects, written in Rust. It reads the `
 | Global content store | cache only | yes | yes |
 | Dependencies' install scripts | run by default | opt-in since v10 | opt-in via `trustedDependencies` |
 | Lockfile | `package-lock.json` | `pnpm-lock.yaml` | `craft.lock` |
-| Workspaces | yes | yes | not yet |
+| Workspaces | yes | yes | [yes](./workspaces), no filters yet |
 | `overrides` / `resolutions` | yes | yes | not yet |
 | Written in | JavaScript | JavaScript | Rust |
 
@@ -30,4 +30,4 @@ craft is a package manager for Node.js projects, written in Rust. It reads the `
 
 craft handles real projects today: Express servers, React with Redux and React Query, Vite and TypeScript builds, native packages such as esbuild, SWC, Lightning CSS and bcrypt, and git, tarball, JSR and local dependencies. These scenarios run against the real npm registry in craft's test suite.
 
-Not supported yet: workspaces and the `workspace:` protocol, `overrides` / `resolutions`, importing `package-lock.json` / `yarn.lock` / `pnpm-lock.yaml`, global installs, `craft publish` and `craft audit`. See [Migrating](./migrating) for what that means for an existing project.
+Not supported yet: running scripts across a workspace, `overrides` / `resolutions`, importing `package-lock.json` / `yarn.lock` / `pnpm-lock.yaml`, global installs, `craft publish` and `craft audit`. See [Migrating](./migrating) for what that means for an existing project.

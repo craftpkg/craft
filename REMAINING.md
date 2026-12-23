@@ -1,6 +1,6 @@
 # Craft — Remaining Work
 
-Status of the Rust package manager as of **2026-10-26**, and the ordered list of work needed to finalize it.
+Status of the Rust package manager as of **2026-12-23**, and the ordered list of work needed to finalize it.
 Work through tasks top to bottom: each phase unblocks the next. Tick a task's box when it is merged.
 
 **Known-bug tests:** every open bug that has a scenario is an `#[ignore = "fixed by <task>: …"]` end-to-end test in
@@ -23,15 +23,29 @@ Legend: **P0** broken installs / crashes · **P1** wrong behaviour · **P2** per
 
 Works today:
 
-- `craft install` / `craft add` / `craft remove` / `craft run` / `craft cache clean --force`
-- Parallel resolution + download from `registry.npmjs.org`, global tarball cache in `~/.craft/packages`
-- Happy-path projects install and run (`express`, `lodash`, `openai`, `axios`, `typescript`, `eslint`)
-- `craft <bin>` dispatches to `node_modules/.bin` (`craft tsc --version` works)
-- `cargo build` and `cargo test` green (62 tests)
+- Phases 0–4 and 6: a content-addressed store in `~/.craft/store`, a strict virtual store per project, peers, aliases,
+  `craft.lock` with frozen installs, platform packages, install scripts with an allowlist, and Windows.
+- Every command in the [CLI reference](./docs/reference/cli.md), `craft dlx` included.
+- Workspaces: one `craft.lock` and one virtual store per repository, `workspace:` links, `add` / `remove` / `update` in a
+  member or at the root with `-w`, and members' scripts in dependency order. W0, W1 and W2.1 of
+  [WORKSPACES.md](./WORKSPACES.md).
 
-Broken or missing, in short: non-semver specs panic, peer deps and aliases don't link, `@types/*` links dangle,
-the global cache is mutated per project (races), no lockfile, no integrity checks, no optional/platform deps,
-no lifecycle scripts, `craft run` doesn't put `.bin` on `PATH`.
+Missing:
+
+- Speed: 5.10–5.13 and 5.17.
+- Workspaces: filters, views across packages, and the task runner (W2.2 on).
+- Phase 7: lockfile import, `overrides`, global installs, `publish`, `audit`.
+
+Known problems:
+
+- A deeper dependency can get another locked version than `craft.lock` records, also in `craft ci`. 5.11 fixes it.
+- `craft dlx` fails when `CI` is set, and `craft dlx` with a tarball or git URL never worked.
+- A dependency's `prepare` script doesn't run for git repositories that need a build.
+- `craft.lock` holds absolute paths for `file:` and `link:` dependencies outside the project, so it differs per machine.
+- A package listed in both `dependencies` and `devDependencies` with different ranges never passes a frozen install.
+- An optional dependency that the registry doesn't have is never recorded, so `craft ci` fails.
+- `craft update --latest` doesn't change a matching `peerDependencies` entry.
+- A direct optional dependency whose trusted script fails makes the install fail.
 
 ---
 
@@ -100,7 +114,7 @@ no lifecycle scripts, `craft run` doesn't put `.bin` on `PATH`.
 | 6.5 | Release & docs accuracy | P2 | [x] |
 | **Phase 7 — Later** | | | |
 | 7.W | Workspaces and the task runner: tracked in [WORKSPACES.md](./WORKSPACES.md) | — | [ ] |
-| 7.x | `package-lock.json` import, overrides, `dlx`, global installs | — | [ ] |
+| 7.x | `package-lock.json` import, overrides, global installs | — | [ ] |
 
 ---
 
@@ -848,8 +862,8 @@ Once a cached packument is older than its `max-age` (300 s on the npm registry),
 
 ## Phase 7 — Later
 
-- Workspaces: `workspaces` field, `workspace:` protocol, `--filter`, `importers` in the lockfile, plus a built-in task
-  runner with caching and `--affected`. Planned task by task in [WORKSPACES.md](./WORKSPACES.md) (W0–W7).
+- Workspaces: installing works. Still to do: `--filter`, and a built-in task runner with caching and `--affected`.
+  Planned task by task in [WORKSPACES.md](./WORKSPACES.md) (W0–W7).
 - Import `package-lock.json` / `yarn.lock` / `pnpm-lock.yaml` for migration.
 - `overrides` / `resolutions`.
 - Global installs (`craft add -g`), `craft link` for local development.

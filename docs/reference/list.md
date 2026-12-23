@@ -41,6 +41,7 @@ Dependencies are grouped by `package.json` section and sorted by name. In the tr
 
 - peers and optional dependencies are marked `(peer)` and `(optional)`;
 - a package that depends back on one of its ancestors is marked `(cycle)` and not expanded again;
+- another [workspace](/guide/workspaces) member shows its folder and isn't expanded: `@acme/ui (workspace: packages/ui)`;
 - an alias shows the package it stands for: `react-18 (npm:react@18.3.1)`.
 
 `craft list` reads only `craft.lock`; it doesn't contact the registry or look at `node_modules`. Without a lockfile:

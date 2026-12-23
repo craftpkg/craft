@@ -71,6 +71,7 @@ export default defineConfig({
         {
           text: 'Using craft',
           items: [
+            { text: 'Workspaces', link: '/guide/workspaces' },
             { text: 'Configuration', link: '/guide/configuration' },
             { text: 'Continuous integration', link: '/guide/ci' },
             { text: 'Windows', link: '/guide/windows' },

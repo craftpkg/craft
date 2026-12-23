@@ -8,7 +8,9 @@ In CI you want an install that's reproducible and fails loudly when the lockfile
 craft ci
 ```
 
-[`craft ci`](/reference/ci) removes `node_modules` and installs exactly what `craft.lock` records. It fails, before downloading anything, when `craft.lock` is missing or doesn't match `package.json`, listing every difference. `craft install` behaves the same way under `CI`, without removing `node_modules` first.
+[`craft ci`](/reference/ci) removes `node_modules` and installs from `craft.lock`. It fails, before deleting or downloading anything, when `craft.lock` is missing or doesn't match `package.json`, listing every difference. `craft install` behaves the same way under `CI`, without removing `node_modules` first.
+
+In a [workspace](./workspaces#continuous-integration), it does this for every package, from any folder.
 
 Production images can leave out `devDependencies`:
 
@@ -82,6 +84,8 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 CMD ["node", "server.js"]
 ```
+
+In a workspace, copy the `package.json` of every member too, to the same folders, before the install. A missing member counts as a difference from `craft.lock`.
 
 On Alpine images, the install script picks craft's static musl build.
 

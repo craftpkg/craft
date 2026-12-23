@@ -256,16 +256,16 @@ unchanged repository costs a few `stat` calls.
 | W0.3 | Project graph with cycle detection | P0 | [x] |
 | W0.4 | e2e fixtures for workspaces | P0 | [x] |
 | **W1 — Install** | | | |
-| W1.1 | Multiple importers in `InstallPipe` and `ResolutionGraph` | P0 | [ ] |
-| W1.2 | Resolve `workspace:` and locally satisfied ranges | P0 | [ ] |
-| W1.3 | Link every importer's `node_modules` against one virtual store | P0 | [ ] |
-| W1.4 | Peers per importer | P0 | [ ] |
-| W1.5 | Lockfile v2: importers per package, `workspace` resolution | P0 | [ ] |
-| W1.6 | Frozen installs, `craft ci` and the up-to-date check across importers | P0 | [ ] |
-| W1.7 | Workspace packages' lifecycle scripts, topologically | P1 | [ ] |
-| W1.8 | Prune across importers, and removed workspace packages | P1 | [ ] |
+| W1.1 | Multiple importers in `InstallPipe` and `ResolutionGraph` | P0 | [x] |
+| W1.2 | Resolve `workspace:` and locally satisfied ranges | P0 | [x] |
+| W1.3 | Link every importer's `node_modules` against one virtual store | P0 | [x] |
+| W1.4 | Peers per importer | P0 | [x] |
+| W1.5 | Lockfile v2: importers per package, `workspace` resolution | P0 | [x] |
+| W1.6 | Frozen installs, `craft ci` and the up-to-date check across importers | P0 | [x] |
+| W1.7 | Workspace packages' lifecycle scripts, topologically | P1 | [x] |
+| W1.8 | Prune across importers, and removed workspace packages | P1 | [x] |
 | **W2 — Commands in a workspace** | | | |
-| W2.1 | `add` / `remove` / `update` target the current package, `-w` the root | P0 | [ ] |
+| W2.1 | `add` / `remove` / `update` target the current package, `-w` the root | P0 | [x] |
 | W2.2 | `--filter`, `-p`, `--all` selectors | P1 | [ ] |
 | W2.3 | `list` / `why` / `outdated` per importer | P1 | [ ] |
 | W2.4 | `craft graph` | P1 | [ ] |
@@ -313,9 +313,9 @@ Nothing user-visible yet; every later task depends on these.
 >   - Scripts run in the project directory with `INIT_CWD` set to the invocation directory.
 >   - Bins (`craft <bin>`, `exec`, `dlx`) run in the invocation directory.
 >   - `init` writes to the invocation directory, even inside another project.
-> - **`.npmrc`** is read in this order: user, then root, then project.
-> - **Not done here: the stray-lockfile refusal (step 5) moves to W1.1.** Until W1 installs from the root, a member
->   still installs as its own project, which is today's behaviour, so refusing its lockfile now would break that.
+> - **`.npmrc`** was read in this order: user, then root, then project. W1 narrowed it: commands that install, and
+>   `outdated`, read only the user's and the root's, and warn about a member's.
+> - **Not done here:** the stray-lockfile refusal (step 5), which came with W1.1.
 
 
 **Today:** `Context::from_env` sets `cwd = current_dir()` (`crates/contract/src/context.rs:43`), and everything
@@ -335,7 +335,8 @@ derives from it: `node_modules_dir()`, `package_json_path()`, `Lockfile::load(&c
    - `invocation_dir: PathBuf`: the real cwd, used for `INIT_CWD` and relative CLI paths.
    - Drop `cwd`, and give the helpers explicit names: `root_node_modules()`, `project_node_modules()`,
      `project_package_json()`.
-4. **Read `.npmrc` hierarchically:** project, then root, then user, so a package can override its registry.
+4. **Read `.npmrc`** from the user and the root. A member's is ignored with a warning, since one lockfile needs one set
+   of registries.
 5. **Inside a workspace, refuse a stray lockfile.** A `craft.lock` in a package directory gets the error
    "`packages/ui/craft.lock` is inside the workspace at `<root>`; remove it", rather than being used silently.
 
@@ -409,7 +410,7 @@ derives from it: `node_modules_dir()`, `package_json_path()`, `Lockfile::load(&c
 >
 >   A package depending on itself adds no edge.
 > - **Waiting for W3.1 config parsing:** `implicitDependencies` and the `linkWorkspacePackages: false` switch.
-> - **Not used yet:** cycle warnings on install come with W1.
+> - **Cycle warnings on install** came with W1.
 
 
 1. **Build `ProjectGraph { nodes: Vec<ProjectId>, deps, dependents }`** from W0.2. An edge exists per D7, and each edge
@@ -440,9 +441,10 @@ derives from it: `node_modules_dir()`, `package_json_path()`, `Lockfile::load(&c
 > - **Known-bug tests for W1,** each confirmed failing today:
 >   - two tests ignored as `fixed by W1.1`;
 >   - two tests ignored as `fixed by W1.2`.
+>
+>   All four pass since W1.
 > - **Playground.** `playground/` is a three-package workspace for trying the real binary by hand.
-> - **Deferred to W1.3:** the real-world Vite + `workspace:^` test needs workspace installs, and `make real-world`
->   runs every ignored test.
+> - **Deferred to W1.3, done there:** the real-world Vite + `workspace:^` test.
 
 
 1. **Add `Project::workspace(&registry, root_json, &[("packages/ui", json!({...})), ...])`** to
@@ -458,7 +460,12 @@ derives from it: `node_modules_dir()`, `package_json_path()`, `Lockfile::load(&c
 
 After this phase a monorepo installs, runs and locks with craft.
 
-### W1.1 Multiple importers in `InstallPipe` and `ResolutionGraph` · P0
+### W1.1 Multiple importers in `InstallPipe` and `ResolutionGraph` · P0 — ✔ done
+
+> Done: `ResolutionGraph` holds importers keyed by relative path over one pool of nodes, and a single project is a
+> workspace with only `"."`. Requests are deduplicated by name, spec, base directory and lock treatment. A direct
+> dependency with an unchanged specifier is pinned to the version its importer entry locked, and a new one reuses the
+> version another member locked for the same specifier. A `craft.lock` in a member's folder is an error.
 
 **Today:**
 - `InstallPipe::new(context, packages)` takes one flat list (`crates/pipeline/src/pipes/install_pipe.rs:35`).
@@ -479,7 +486,11 @@ After this phase a monorepo installs, runs and locks with craft.
 **Done when:** a repository with two packages that share `react` resolves it once (measured with the mock
 registry's `requested_paths`), and the graph has three importers.
 
-### W1.2 Resolve `workspace:` and locally satisfied ranges · P0
+### W1.2 Resolve `workspace:` and locally satisfied ranges · P0 — ✔ done
+
+> Done: `EdgeTarget::Importer` links to a member. `Workspace::local_target` is the one rule for "does this link
+> locally", shared by the resolver, the lockfile check and `ProjectGraph`. A nested workspace is skipped with a warning.
+> `linkWorkspacePackages: false` waits for W3.1.
 
 **Today:** `DependencySpec::Workspace` is rejected at `crates/resolver/src/resolver.rs:106`.
 
@@ -499,7 +510,13 @@ registry's `requested_paths`), and the graph has three importers.
    with a published copy, and the registry is right.
 5. **Delete the "not supported yet" test** (`resolver.rs:180-194`) and replace it with cases for each spec form.
 
-### W1.3 Link every importer's `node_modules` against one virtual store · P0
+### W1.3 Link every importer's `node_modules` against one virtual store · P0 — ✔ done
+
+> Done: one virtual store at the root, relative links to members, and a `node_modules` and `.bin` per member. Bins of
+> members are linked before they are built and made executable after the member's scripts ran. The real-world test
+> `a_vite_app_builds_with_a_workspace_library` builds a Vite app with a React library.
+> **Known limits:** a bin built outside an install needs its own executable bit, and a `bin` added to a member's
+> `package.json` isn't linked while `craft install` finds nothing else to do.
 
 **Today:** `LinkerPipe` is bound to one `node_modules` (`crates/pipeline/src/pipes/linker_pipe.rs`): one
 `VirtualStore`, root links, root bins, one prune root set.
@@ -525,20 +542,28 @@ registry's `requested_paths`), and the graph has three importers.
 - `require('react')` from `packages/ui` and from `apps/web` return the same instance when both lock the same version;
 - each package's `.bin` holds only its own dependencies' bins.
 
-### W1.4 Peers per importer · P0
+### W1.4 Peers per importer · P0 — ✔ done
+
+> Done: a peer resolves from the dependent's parent, then the importer, then its own range. With more than one importer,
+> an instance id also covers the peers that packages below it take from the importer. A member can provide a peer. Peers
+> that nest without end are an error naming the packages.
 
 **Today:** `resolve_peers` (`crates/pipeline/src/pipes/peers.rs:19`) uses one root `Scope` built from
 `graph.roots`.
 
 **Change:** give each importer its own root scope, so a peer of `apps/web`'s dependency falls back to `apps/web`'s
 dependencies, not the root's. A package that needs a peer from the project gets one instance id per distinct peer set
-(`ui@1.0.0_react@19.3.1`), exactly as today across subtrees.
+(`ui@1.0.0_react@19.3.1`). In a workspace the id also has to cover the peers that packages below it take from the
+importer. Otherwise two members with different React versions would share one instance, and one gets the wrong React.
 
 A workspace package's own peers resolve from its own `devDependencies`, the pnpm default. Making the consumer's copy
 win needs an injected, copied workspace package. That is a later option (`dependenciesMeta.<name>.injected`), not
 part of this plan's P0.
 
-### W1.5 Lockfile v2: importers per package, `workspace` resolution · P0
+### W1.5 Lockfile v2: importers per package, `workspace` resolution · P0 — ✔ done
+
+> Done: version 2 is written only with more than one importer; version 1 files are unchanged. A normal install upgrades
+> version 1, a frozen one rejects it.
 
 **Today:** `lockfile_from_graph` (`crates/pipeline/src/pipes/lock.rs:10`) writes only `importers["."]`.
 
@@ -562,13 +587,19 @@ part of this plan's P0.
     "apps/web":    { "dependencies": {
                        "@acme/ui": { "specifier": "workspace:^", "version": "workspace:packages/ui" },
                        "react":    { "specifier": "^19.2.0",     "version": "react@19.3.1" } } },
-    "packages/ui": { "peerDependencies": { "react": { "specifier": "^19", "version": "react@19.3.1" } } }
+    "packages/ui": { "devDependencies": { "react": { "specifier": "^19", "version": "react@19.3.1" } } }
   },
   "packages": { "react@19.3.1": { … } }
 }
 ```
 
-### W1.6 Frozen installs, `craft ci` and the up-to-date check across importers · P0
+### W1.6 Frozen installs, `craft ci` and the up-to-date check across importers · P0 — ✔ done
+
+> Done: differences carry the member's path, and added, removed and re-versioned members count. `craft ci` checks
+> `craft.lock` before it deletes any `node_modules`. "Already up to date" takes 8.3 ms on a generated workspace of 50
+> members (median of 10 runs, release build, Apple M5 Max); the target was 20 ms.
+> **Known limit:** a deeper dependency can get another locked version than the one recorded, also in `craft ci`, until
+> 5.11 in REMAINING.md installs from the lockfile's graph.
 
 1. **Compare every importer.** `lock_differences` (`crates/actor/src/lock_state.rs:93`) compares every importer
    against its manifest, and reports each difference prefixed with the package path:
@@ -582,7 +613,12 @@ part of this plan's P0.
 **Done when:** `craft install` in an installed, unchanged 50-package workspace prints `Already up to date` in under
 20 ms.
 
-### W1.7 Workspace packages' lifecycle scripts, topologically · P1
+### W1.7 Workspace packages' lifecycle scripts, topologically · P1 — ✔ done
+
+> Done: members run by level of the project graph without the root, up to 8 at a time, and the root runs last. Only the
+> root's `trustedDependencies` count, and `craft trust` writes there.
+> **Known limits:** an order that exists only through the root is lost; `craft add` in an install script leaves
+> `craft.lock` stale; a `file:` dependency on a member is copied before the member's scripts run.
 
 **Today:** `run_project_scripts` (`crates/pipeline/src/pipes/lifecycle.rs:263`) runs the root's `preinstall`,
 `install`, `postinstall` and `prepare`, in that order.
@@ -594,7 +630,10 @@ shown on failure. This matches npm and pnpm, which run `prepare` in workspace pa
 
 `--ignore-scripts` skips them as it does today.
 
-### W1.8 Prune across importers, and removed workspace packages · P1
+### W1.8 Prune across importers, and removed workspace packages · P1 — ✔ done
+
+> Done: each member's `node_modules` is pruned against its own dependencies and the virtual store against all of them.
+> Sources of members and of `file:` / `link:` dependencies are protected from deletion, also behind symlinks.
 
 1. **Prune per importer.** `prune_to_graph` (`crates/pipeline/src/pipes/prune.rs:21`) prunes each importer's
    `node_modules` against that importer's roots. The virtual store is pruned against the union of every importer's
@@ -606,7 +645,11 @@ shown on failure. This matches npm and pnpm, which run `prepare` in workspace pa
 
 ## W2 — Commands in a workspace
 
-### W2.1 `add` / `remove` / `update` target the current package, `-w` the root · P0
+### W2.1 `add` / `remove` / `update` target the current package, `-w` the root · P0 — ✔ done
+
+> Done: `add`, `remove` and `update` act on the current package, or on the root with `-w`. A member is saved as
+> `workspace:^`, and a registry copy that would link locally as `npm:<name>@<range>`. `remove` makes no requests and warns
+> when a remaining package loses a required peer. `-F` moved to W2.2.
 
 1. **Pick the target package:**
    - `craft add zod` inside `packages/ui` edits `packages/ui/package.json`.
@@ -618,7 +661,6 @@ shown on failure. This matches npm and pnpm, which run `prepare` in workspace pa
 3. **Work across the whole workspace:**
    - All three commands resolve the whole workspace, so the lockfile stays consistent, but they only rewrite the
      targeted `package.json`.
-   - With `-F`, they target every selected package: `craft add -D vitest -F "./packages/*"`.
 4. **Remove without touching the network.** `craft remove` keeps today's network-free path, scoped to an importer:
    `Lockfile::remove_dependency(importer, name)`.
 
@@ -631,14 +673,19 @@ shown on failure. This matches npm and pnpm, which run `prepare` in workspace pa
 3. **Fail clearly when nothing matches:** `no packages match -F "@acme/nope"`. Add `--allow-empty` for scripts that
    expect it.
 4. **`[ref]` selectors** wait for W5.1. Until then they fail with a pointer to the task.
+5. **`add`, `remove` and `update` accept `-F`** and target every selected package:
+   `craft add -D vitest -F "./packages/*"`.
 
 ### W2.3 `list` / `why` / `outdated` per importer · P1
+
+> Started: inside a member, all three read the root's `craft.lock` and answer for that member. A link to another member
+> shows as `@acme/ui (workspace: packages/ui)` and isn't expanded. Views across packages are still to do.
 
 - `craft list` lists the current package's dependencies. `--all` groups every importer under its path, and
   `--depth` works as today.
 - `craft why react` answers across the workspace, showing which importers reach a package and through what.
 - `craft outdated` reports per importer, merging rows where many importers use the same version.
-- `craft update -F …` follows W2.1.
+- `craft update -F …` follows W2.2.
 
 ### W2.4 `craft graph` · P1
 
@@ -939,6 +986,9 @@ Versioning and changelogs (`nx release`, changesets) are out of scope for this p
    entry with a bad signature is a miss and a warning. A shared cache is otherwise a way to poison builds.
 
 ### W7.5 Docs · P1
+
+> Started: the guide page covers installing, and the introduction, migration, sources and lockfile pages and the CLI
+> reference describe W1 and W2.1. Tasks, caching, `--affected`, catalogs and the developer pages are still to do.
 
 **Guide:**
 - Add `docs/guide/workspaces.md` under Concepts, covering:

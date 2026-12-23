@@ -25,7 +25,7 @@ typescript  5.6.3    5.9.3   7.0.2   devDependencies
 | Latest | The version the `latest` dist-tag points to: what `craft update --latest` installs |
 | Type | The `package.json` section |
 
-Only dependencies that are behind are listed, and only registry dependencies are checked. When nothing is behind:
+Only dependencies that are behind are listed, and only registry dependencies are checked, in a [workspace](/guide/workspaces) those of the package you are in. When nothing is behind:
 
 ```text
 All dependencies are up to date

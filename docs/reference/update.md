@@ -14,18 +14,25 @@ Aliases: `craft up`, `craft upgrade`.
 | --- | --- |
 | `[PACKAGES]...` | The dependencies to update; all of them when none are given |
 | `-L`, `--latest` | Move to the latest versions and rewrite the specifiers in `package.json` |
+| `-w`, `--workspace-root` | Update the workspace root's dependencies instead of the current package's |
 
 Plus the [global options](./cli#global-options).
 
 ## Within the specifiers
 
-Without `--latest`, `package.json` doesn't change. craft re-resolves the named dependencies (or all of them), ignoring their locked versions, to the newest versions their ranges allow, along with their own dependencies. Other dependencies keep what's locked.
+Without `--latest`, `package.json` doesn't change. craft re-resolves the named dependencies (or all of them), ignoring their locked versions, to the newest versions their ranges allow, along with their own dependencies. Other direct dependencies keep what's locked.
 
 ```text
 $ craft update
 ~ express 4.21.2 → 4.22.3
 ~ typescript 5.6.3 → 5.9.3
 69 packages installed in 0.9s
+```
+
+In a [workspace](/guide/workspaces#update-dependencies), only the package you are in is updated. Dependencies on other members are skipped:
+
+```text
+@acme/ui is a workspace package (packages/ui), so there is nothing to update
 ```
 
 ## To the latest versions

@@ -1,6 +1,6 @@
 # Lockfile
 
-craft writes `craft.lock` next to `package.json` after every install, `add`, `update` and `remove`. Commit it: with a lockfile, every machine installs the same versions from the same sources, without asking the registry which versions exist.
+craft writes `craft.lock` next to `package.json`, or at the root of a [workspace](./workspaces), after every install, `add`, `update` and `remove`. Commit it: with a lockfile, every machine installs the same versions from the same sources, without asking the registry which versions exist.
 
 ## Format
 
@@ -41,6 +41,24 @@ craft writes `craft.lock` next to `package.json` after every install, `add`, `up
 - **`packages`** has one entry per package instance, keyed like the virtual store: `name@version`, with the resolved peers appended for packages that have them (`react-redux@9.2.0_react@19.1.0`).
 - Each package lists its `dependencies`, `peerDependencies` and `optionalDependencies` as package keys, and its `os`, `cpu` and `libc` constraints when it has any.
 
+In a workspace, `lockfileVersion` is `2` and `importers` has one entry per package, named after its folder. A link to another member has no entry in `packages`:
+
+```json
+{
+  "lockfileVersion": 2,
+  "importers": {
+    ".": {},
+    "apps/web": {
+      "dependencies": {
+        "@acme/ui": { "specifier": "workspace:^", "version": "workspace:packages/ui" },
+        "react": { "specifier": "^19.2.0", "version": "react@19.3.1" }
+      }
+    },
+    "packages/ui": {}
+  }
+}
+```
+
 ### Resolutions
 
 | `type` | Fields | Used for |
@@ -52,13 +70,14 @@ craft writes `craft.lock` next to `package.json` after every install, `add`, `up
 | `link` | `path` | `link:` dependencies |
 | `git` | `url`, `commit` | git dependencies, pinned to the commit |
 
-Local paths are relative to the project and always use `/`.
+Local paths are relative to the folder of `craft.lock` and always use `/`.
 
 Packages for other platforms, such as the Linux build of a native module when you're on a Mac, are locked too, so one lockfile installs everywhere. See [Platform packages](./platforms).
 
 ## How installs use it
 
-- **Locked versions win.** A dependency whose specifier hasn't changed keeps its locked version, even when newer matching versions exist. Git dependencies stay on their locked commit.
+- **Locked versions win.** A direct dependency whose specifier hasn't changed keeps exactly its locked version, even when newer matching versions exist. Git dependencies stay on their locked commit.
+- **Deeper dependencies** also stay on locked versions, but not always the same one. When `craft.lock` holds several versions of a package, a dependency of a dependency gets the highest one that fits its range. After `craft add ms`, for example, a package that was locked to an older `ms` can move to the new one on the next install, also with `craft ci`.
 - **Changed specifiers re-resolve.** Edit a range in `package.json` and only that dependency resolves afresh; its own dependencies still prefer what's locked.
 - **`craft add` resolves the packages you name afresh**, so `craft add react` gets the latest even if an older `react` is locked.
 - **`craft update`** re-resolves within the specifiers, ignoring the locked versions of what it updates. See [`craft update`](/reference/update).
@@ -85,14 +104,22 @@ A frozen install uses only the lockfile. It fails before any download when:
   error: ms@^2.1.3 is not in craft.lock; run `craft install` to update it
   ```
 
-and it never rewrites the lockfile. Installs are frozen by default when the `CI` environment variable is set (to anything but `0` or `false`). [`craft ci`](/reference/ci) removes `node_modules` first, then runs a frozen install.
+and it never rewrites the lockfile. Installs are frozen by default when the `CI` environment variable is set (to anything but `0` or `false`). [`craft ci`](/reference/ci) makes the same check, then removes `node_modules` and installs.
+
+In a workspace, each difference starts with the member's folder, and a member that was added or removed is a difference too:
+
+```text
+error: craft.lock is out of date with package.json: packages/new is not in craft.lock, packages/utils: ms (not in craft.lock); run `craft install` to update it
+```
 
 ## Versions
 
-`lockfileVersion` is `1`. A lockfile written by a newer craft is rejected instead of misread:
+`lockfileVersion` is `1` for a single project and `2` for a workspace. When a project becomes a workspace, `craft install` upgrades its lockfile; a frozen install fails until then.
+
+A lockfile written by a newer craft is rejected instead of misread:
 
 ```text
-error: craft.lock has lockfileVersion 2, but this craft reads up to 1; upgrade craft
+caused by: craft.lock has lockfileVersion 3, but this craft reads up to 2; upgrade craft
 ```
 
 craft can't import `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml` yet. The first `craft install` in a project resolves from `package.json` and writes `craft.lock`.

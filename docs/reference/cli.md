@@ -33,6 +33,14 @@ With no command, craft runs `craft install`.
 
 craft acts on the nearest directory with a `package.json`, looking in the current directory and then its parents, so every command works from anywhere inside a project: `craft install` in `src/components` installs the project above it. Scripts run in that project directory, and bins run in the directory you started craft from. [`craft init`](./init) is the exception: it always creates `package.json` in the current directory.
 
+In a [workspace](/guide/workspaces), that directory's package is the one a command is about:
+
+| Command | Acts on |
+| --- | --- |
+| `install`, `ci`, `trust` | the whole workspace |
+| `add`, `remove`, `update` | the package you are in, or the root with `-w` |
+| `list`, `why`, `outdated`, `run` | the package you are in |
+
 ## Global options
 
 These work with every command, before or after it.
@@ -60,7 +68,7 @@ On a terminal, craft shows one live status line while it works (`Resolving depen
 218 packages installed in 1.9s
 ```
 
-When stderr isn't a terminal, in CI, or with `--debug`, the status line is replaced by plain output. Warnings and errors always go to stderr.
+In a workspace, the changes of each member are listed under its folder. When stderr isn't a terminal, in CI, or with `--debug`, the status line is replaced by plain output. Warnings and errors always go to stderr.
 
 ## Exit codes
 
