@@ -64,11 +64,15 @@ impl OwnFiles {
         let Some(WorkspaceFolders { root, store }) = &self.workspace else {
             return file.starts_with(&self.package_dir);
         };
-        // The folders leading to the workspace may have any name.
-        let below_root = file.strip_prefix(root).ok();
-        let is_in_workspace = below_root.is_some() || file.starts_with(&self.package_dir);
-        let is_installed = has_node_modules(below_root.unwrap_or(file)) || file.starts_with(store);
-        is_in_workspace && !is_installed
+        // The folders leading to the workspace or the package may have any name.
+        let Ok(inside) = file
+            .strip_prefix(root)
+            .or_else(|_| file.strip_prefix(&self.package_dir))
+        else {
+            return false;
+        };
+        let is_installed = has_node_modules(inside) || file.starts_with(store);
+        !is_installed
     }
 }
 
@@ -127,5 +131,12 @@ mod tests {
         assert!(outside.contains(Path::new("/elsewhere/ui/dist/cli.js")));
         assert!(!outside.contains(Path::new("/elsewhere/ui/node_modules/x/cli.js")));
         assert!(!outside.contains(Path::new("/elsewhere/other/cli.js")));
+
+        let below_node_modules = member("/node_modules/shared/ui");
+        assert!(below_node_modules.contains(Path::new("/node_modules/shared/ui/dist/cli.js")));
+        assert!(
+            !below_node_modules
+                .contains(Path::new("/node_modules/shared/ui/node_modules/x/cli.js"))
+        );
     }
 }
