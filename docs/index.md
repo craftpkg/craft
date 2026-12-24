@@ -36,7 +36,7 @@ features:
     details: Tarballs are checked against their integrity hash, and dependencies' install scripts run only for packages listed in trustedDependencies.
   - icon: 🧩
     title: npm-compatible
-    details: Semver ranges, dist-tags, npm aliases, git and tarball URLs, file and link dependencies, peer and optional dependencies, platform packages, and .npmrc registries and auth.
+    details: Semver ranges, dist-tags, npm aliases, git and tarball URLs, file and link dependencies, peer and optional dependencies, workspaces, platform packages, and .npmrc registries and auth.
   - icon: 🖥️
     title: Everywhere
     details: Native binaries for Linux (glibc and musl, x64 and arm64), macOS and Windows, with no runtime dependencies.

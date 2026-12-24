@@ -19,6 +19,7 @@
 - 📦 **Strict**: every package sees only the dependencies it declares, so undeclared imports fail on your machine, not in production.
 - 🛡️ **Safe by default**: tarballs are integrity-checked, and dependencies' install scripts run only when listed in `trustedDependencies`.
 - 🧩 **npm-compatible**: ranges, dist-tags, aliases, git, tarball, `file:` and `link:` dependencies, peers, platform packages, and `.npmrc` registries and auth.
+- 🗂️ **Workspaces**: one install and one `craft.lock` for every package in a monorepo, linked to each other with `workspace:`.
 - 🖥️ **Everywhere**: native binaries for Linux (glibc and musl), macOS and Windows.
 
 ## ⚡ Benchmarks
@@ -58,6 +59,8 @@ craft run build               # run a script; craft tsc runs a dependency's bin
 craft dlx create-vite my-app  # run a package without adding it
 craft ci                      # clean, frozen install for CI
 ```
+
+In a monorepo, list the package folders in the root `package.json` (`"workspaces": ["apps/*", "packages/*"]`). `craft install` then covers all of them, and `craft add` changes the package you are in, or the root with `-w`. See [Workspaces](https://craftpkg.github.io/craft/guide/workspaces).
 
 Every command is documented in the [CLI reference](https://craftpkg.github.io/craft/reference/cli).
 

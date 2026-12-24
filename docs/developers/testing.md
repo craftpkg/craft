@@ -31,6 +31,7 @@ fn installs_dependencies_and_their_subtree() {
 ```
 
 - Each test gets its own project directory and craft home, so tests run in parallel and leave nothing behind.
+- `Project::workspace(&registry, root, &[("packages/ui", manifest)])` sets up a workspace, `project.craft_in("packages/ui")` runs craft in a member, and `project.require_from("packages/ui", …)` loads a package from there.
 - Fixtures have real integrity hashes, and their default `index.js` requires their dependencies, so `project.require(…)` under Node proves the tree resolves.
 - The mock registry can require tokens, fail requests with chosen statuses and `Retry-After`, send `max-age`, serve over TLS with a self-signed certificate, act as an HTTP proxy, and record request paths, headers and concurrency.
 - Scripts in fixtures use `node -e` rather than shell commands, so the same tests run on Windows.
