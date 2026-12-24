@@ -22,6 +22,12 @@ craft accepts the specifiers npm does, in `package.json` and on the `craft add` 
 
 `craft add react` saves a caret range of the version it installs (`^19.2.0`); `craft add -E react` saves the exact version.
 
+A dependency's name has to be `name` or `@scope/name`. craft refuses names that would reach outside `node_modules`, in your `package.json` and in any package it installs:
+
+```text
+error: invalid package name "../../src" in the dependencies of package.json
+```
+
 Packages under a scope can come from their own registry. See [Configuration](./configuration#scoped-registries).
 
 ## Aliases
@@ -62,6 +68,14 @@ Accepted forms:
 | GitHub shorthand | `owner/repo` |
 | Git URLs | `git+https://…`, `git+ssh://…`, `git+file://…`, `git://…` |
 | scp-style | `git@github.com:owner/repo.git` |
+
+craft accepts the protocols `https`, `http`, `ssh`, `git` and `file`. It refuses a URL that git or ssh could read as an option:
+
+```text
+error: failed to install x@git+ssh://-oProxyCommand=x/y.git
+  caused by: invalid git dependency: git+ssh://-oProxyCommand=x/y.git
+  caused by: -oProxyCommand=x is not a host name
+```
 
 After `#`, give a branch, tag or commit, or `semver:<range>` to pick the highest tag that satisfies the range. Without a ref, craft uses the default branch.
 
@@ -105,6 +119,14 @@ Relative paths resolve against the directory of the `package.json` that declares
 
 `craft add ./packages/ui` names the dependency after the package it finds there and saves `"ui": "file:packages/ui"`. URLs and `file:` / `link:` specifiers are saved as given.
 
-## Not supported yet
+## Workspace packages
 
-`workspace:` specifiers fail with `workspace dependencies are not supported yet`, since craft doesn't support workspaces yet.
+```json
+{
+  "dependencies": {
+    "@acme/ui": "workspace:^"
+  }
+}
+```
+
+`workspace:` links another package of the same repository. A plain range such as `^1.0.0` does too, when that package's version satisfies it. See [Workspaces](./workspaces#depend-on-another-member).

@@ -1,11 +1,17 @@
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use contract::{Actor, Context, Result};
 use lockfile::Lockfile;
-use package::{DependencySection, PackageJson, ProjectManifest};
-use pipeline::prune_node_modules;
+use package::{DependencySection, ProjectManifest, validate_name};
+use pipeline::{forget_installed_state, prune_node_modules};
 
-use crate::lock_state::{InstallMode, mark_installed};
+use crate::active_workspace::ActiveWorkspace;
+use crate::lock_state::{
+    InstallMode, is_marked_installed, lock_differences, mark_installed, save_both,
+};
+use crate::removal::{Removal, hoisted_names, is_foreign, shares_folders};
+use crate::removed_peers::lost_required_peers;
 use crate::scripts::script_policy;
 use crate::summary::report_changes;
 
@@ -24,29 +30,94 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
         Self { context, payload }
     }
 
+    /// Works from what is installed, without resolving, so it needs no network.
     async fn run(&self) -> Result<()> {
-        let node_modules = self.context.node_modules_dir();
-
-        for package_name in &self.payload.packages {
-            for bin_name in remove_bins(&node_modules, package_name).await? {
-                debug::info!("Removed bin {} of {}", bin_name, package_name);
-            }
-
-            let package_path = node_modules.join(package_name);
-            if fsutil::remove_entry(&package_path).await? {
-                debug::info!("Removed {} from node_modules", package_name);
-            } else {
-                debug::warning!("Package {} not found in node_modules", package_name);
-            }
+        for name in &self.payload.packages {
+            validate_name(name)?;
         }
-        prune_node_modules(&node_modules).await?;
-
-        let package_json_path = self.context.package_json_path();
-        if !package_json_path.exists() {
+        let root_node_modules = self.context.root_node_modules();
+        let has_package_json = self.context.root.join("package.json").exists();
+        if !has_package_json {
+            forget_installed_state(&root_node_modules).await?;
+            self.clean_node_modules(std::slice::from_ref(&root_node_modules), None)
+                .await?;
             return Ok(());
         }
 
-        let mut manifest = ProjectManifest::open(&package_json_path).await?;
+        let active = ActiveWorkspace::load(&self.context)?;
+        let mut manifest = ProjectManifest::open(&self.context.project_package_json()).await?;
+        let lockfile = Lockfile::load(&self.context.root).await?;
+        let policy = script_policy(active.root_manifest()?, false);
+        let mode = InstallMode {
+            workspace: &active.workspace,
+            policy: &policy,
+            production: false,
+            kept_dev: Vec::new(),
+        };
+        let was_current = match &lockfile {
+            Some(lockfile) => self.is_current(&active, lockfile, &mode).await,
+            None => false,
+        };
+        let is_manifest_changed = self.remove_from_manifest(&mut manifest);
+
+        let Some(before) = lockfile else {
+            forget_installed_state(&root_node_modules).await?;
+            self.clean_node_modules(&active.node_modules_dirs(), None)
+                .await?;
+            if is_manifest_changed {
+                manifest.save().await?;
+            }
+            return Ok(());
+        };
+        let mut after = before.clone();
+        for package_name in &self.payload.packages {
+            after.remove_dependency(&active.target, package_name);
+        }
+        let node_modules = self.context.project_node_modules();
+        let lost_peers = lost_required_peers(&before, &after, &active.target, &node_modules).await;
+
+        forget_installed_state(&root_node_modules).await?;
+        let removal = self
+            .clean_node_modules(&active.node_modules_dirs(), Some(&hoisted_names(&after)))
+            .await?;
+        if is_manifest_changed {
+            save_both(&self.context, &manifest, &after).await?;
+        } else {
+            after.save(&self.context.root).await?;
+        }
+
+        let is_still_current = was_current
+            && !removal
+                .leaves_gaps(&before, &after, &active.target, &node_modules)
+                .await;
+        if is_still_current {
+            mark_installed(&self.context, &after, &mode).await?;
+        }
+        report_changes(&self.context, Some(&before), &after);
+        for (package, peer) in lost_peers {
+            self.context.reporter.warn(format!(
+                "{package} needs peer {peer}, which you removed; run `craft install` to update craft.lock"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl RemovePackageActor {
+    /// Whether `node_modules` is what the package.json files and craft.lock describe.
+    async fn is_current(
+        &self,
+        active: &ActiveWorkspace,
+        lockfile: &Lockfile,
+        mode: &InstallMode<'_>,
+    ) -> bool {
+        let is_lockfile_current = lock_differences(lockfile, &active.workspace)
+            .is_ok_and(|differences| differences.is_empty());
+        is_lockfile_current && is_marked_installed(&self.context, lockfile, mode).await
+    }
+
+    /// Drops the packages from every section. Returns whether any was listed.
+    fn remove_from_manifest(&self, manifest: &mut ProjectManifest) -> bool {
         let mut is_changed = false;
         for package_name in &self.payload.packages {
             let mut was_listed = false;
@@ -56,7 +127,6 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
                     was_listed = true;
                 }
             }
-
             if !was_listed {
                 self.context.reporter.warn(format!(
                     "{package_name} is not a dependency of this project"
@@ -64,42 +134,66 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
             }
             is_changed |= was_listed;
         }
+        is_changed
+    }
 
-        if is_changed {
-            manifest.save().await?;
-            debug::info!("Updated package.json");
+    /// Removes the packages from the project's own `node_modules`, then what none of `importers`,
+    /// the `node_modules` of every package, uses any more. `hoisted` names what stays hoisted.
+    async fn clean_node_modules(
+        &self,
+        importers: &[PathBuf],
+        hoisted: Option<&HashSet<String>>,
+    ) -> Result<Removal> {
+        let node_modules = self.context.project_node_modules();
+        let root_node_modules = self.context.root_node_modules();
+        let mut removal = Removal {
+            shares_folders: shares_folders(&root_node_modules, importers),
+            ..Removal::default()
+        };
+        if is_foreign(&node_modules, &root_node_modules, importers) {
+            fsutil::remove_entry(&node_modules).await?;
         }
-        self.remove_from_lockfile().await
+
+        for package_name in &self.payload.packages {
+            for bin_name in remove_bins(&node_modules, package_name).await? {
+                debug::info!("Removed bin {} of {}", bin_name, package_name);
+                removal.bins.push(bin_name);
+            }
+
+            removal.replaced_scope |= make_scope_real(&node_modules, package_name).await?;
+            if fsutil::remove_entry(&node_modules.join(package_name)).await? {
+                debug::info!("Removed {} from node_modules", package_name);
+                removal.packages.push(package_name.clone());
+            } else {
+                debug::warning!("Package {} not found in node_modules", package_name);
+            }
+        }
+        removal.unhoisted = prune_node_modules(&root_node_modules, importers, hoisted).await?;
+        Ok(removal)
     }
 }
 
-impl RemovePackageActor {
-    /// Drops the packages and whatever only they needed from `craft.lock`, without resolving.
-    async fn remove_from_lockfile(&self) -> Result<()> {
-        let Some(mut lockfile) = Lockfile::load(&self.context.cwd).await? else {
-            return Ok(());
-        };
-        let before = lockfile.clone();
-        for package_name in &self.payload.packages {
-            lockfile.remove_dependency(package_name);
-        }
-        lockfile.save(&self.context.cwd).await?;
-        let package_json = PackageJson::from_file(&self.context.package_json_path()).await?;
-        let policy = script_policy(&package_json, false);
-        let mode = InstallMode {
-            policy: &policy,
-            production: false,
-        };
-        mark_installed(&self.context, &lockfile, &mode).await?;
-        report_changes(&self.context, Some(&before), &lockfile);
-        Ok(())
+/// Replaces the package's `@scope` directory when it is a symlink, whose target isn't craft's to
+/// delete from. Returns whether it did.
+async fn make_scope_real(node_modules: &Path, package_name: &str) -> Result<bool> {
+    let Some((scope, _)) = package_name.split_once('/') else {
+        return Ok(false);
+    };
+    let scope_dir = node_modules.join(scope);
+    let is_symlink = scope_dir.is_symlink();
+    if is_symlink {
+        fsutil::ensure_real_dir(&scope_dir).await?;
     }
+    Ok(is_symlink)
 }
 
 /// Removes the `.bin` entries that run something inside the package, returning their names.
 async fn remove_bins(node_modules: &Path, package_name: &str) -> Result<Vec<String>> {
     let bin_dir = node_modules.join(".bin");
     let package_dir = node_modules.join(package_name);
+    if bin_dir.is_symlink() {
+        return Ok(Vec::new());
+    }
 
     let mut removed = Vec::new();
     for name in fsutil::bin_names(&bin_dir).await? {

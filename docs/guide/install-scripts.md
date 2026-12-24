@@ -31,7 +31,7 @@ or edit `package.json` yourself and run `craft install`:
 }
 ```
 
-Trust is by package name and applies wherever the package appears in your tree. Changing the list counts as a change, so the next `craft install` builds newly trusted packages even when nothing else changed.
+In a [workspace](./workspaces#trust-at-the-root), the list in the root `package.json` counts for every package. Trust is by package name and applies wherever the package appears in your tree. Changing the list counts as a change, so the next `craft install` builds newly trusted packages even when nothing else changed.
 
 ## How builds run
 
@@ -50,7 +50,9 @@ Many packages with install scripts don't need them. esbuild, SWC and Lightning C
 
 ## Your project's own scripts
 
-The scripts in your own `package.json` are always trusted. `craft install` and `craft ci` run the project's `preinstall`, `install`, `postinstall` and `prepare`, in that order, after its dependencies are installed.
+The scripts in your own `package.json` are always trusted. `craft install` and `craft ci` run the project's `preinstall`, `install`, `postinstall` and `prepare`, in that order, after its dependencies are installed. In a workspace they run these for every member, each after the members it depends on, and for the root last. See [Workspaces](./workspaces#scripts).
+
+Don't run `craft add` in one of these scripts: the install that is running writes `craft.lock` when it finishes, without the added package. A script that runs `craft install` without a condition starts itself again and never ends.
 
 ## Turning scripts off
 

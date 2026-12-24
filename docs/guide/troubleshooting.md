@@ -52,6 +52,18 @@ A private registry, or a proxy that inspects TLS, presents a certificate signed 
 
 A frozen install (`craft ci`, `--frozen-lockfile`, or any install with `CI` set) found `package.json` changed without `craft.lock`. Run `craft install` locally and commit the updated lockfile.
 
+### `… is inside the workspace at …; remove it`
+
+A member of a [workspace](./workspaces) has its own `craft.lock`, usually from before it joined. Only the root's is used. Delete the member's.
+
+### `… isn't executable` when running a workspace bin
+
+```text
+error: ui isn't executable; run "chmod +x /work/acme/packages/ui/dist/cli.js" or let the package's build set it
+```
+
+The bin was built after the install and isn't executable. Run `craft ci`, or have the build run `chmod +x`. See [Workspaces](./workspaces#bins-that-are-built).
+
 ### `Cannot find module 'x'` after switching to craft
 
 Your code uses a package it doesn't declare, and npm's flat `node_modules` was hiding that. Add it: `craft add x`. See [Migrating](./migrating#what-changes).

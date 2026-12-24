@@ -1,5 +1,5 @@
 use predicates::prelude::*;
-use predicates::str::contains;
+use predicates::str::{contains, is_match};
 use serde_json::json;
 
 use crate::common::World;
@@ -69,9 +69,10 @@ fn list_why_and_remove_follow_the_real_tree() {
         .args(["why", "mime-types"])
         .assert()
         .success()
-        .stdout(contains(
-            "dependencies: express 4.21.2 → accepts 1.3.8 → mime-types",
-        ));
+        .stdout(
+            is_match(r"dependencies: express 4\.21\.2 → accepts 1\.3\.\d+ → mime-types")
+                .expect("valid regex"),
+        );
     world
         .craft()
         .args(["why", "left-pad"])

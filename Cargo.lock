@@ -11,6 +11,7 @@ dependencies = [
  "debug",
  "fsutil",
  "lockfile",
+ "node-semver",
  "package",
  "pipeline",
  "process",
@@ -388,6 +389,7 @@ dependencies = [
  "debug",
  "fsutil",
  "manager",
+ "package",
  "predicates",
  "progress",
  "serde_json",
@@ -679,6 +681,19 @@ dependencies = [
  "r-efi",
  "wasip2",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "globset"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e47d37d2ae4464254884b60ab7071be2b876a9c35b696bd018ddcc76847309cd"
+dependencies = [
+ "aho-corasick",
+ "bstr",
+ "log",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]
@@ -1220,6 +1235,7 @@ dependencies = [
  "anyhow",
  "contract",
  "fsutil",
+ "globset",
  "node-semver",
  "serde",
  "serde_json",

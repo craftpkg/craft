@@ -6,9 +6,26 @@ use std::path::{Path, PathBuf};
 
 use crate::context::PathContext;
 
-/// Makes `link` run `source`, replacing whatever was there.
+/// Makes `link` run `source`, replacing whatever was there. The file has to be executable for that:
+/// see [`make_executable`].
 pub async fn link_bin(source: &Path, link: &Path) -> io::Result<()> {
     platform::link_bin(source, link).await.at("link bin", link)
+}
+
+/// Brings the bins in `bin_dir` up to date with the files they run, some of which may have been built
+/// since. Only shims depend on what is in the file.
+pub async fn refresh_bins(bin_dir: &Path) -> io::Result<()> {
+    platform::refresh_bins(bin_dir).await
+}
+
+/// Lets `file` be run directly, as far as its permissions can be changed. Follows symlinks.
+pub async fn make_executable(file: &Path) {
+    platform::make_executable(file).await;
+}
+
+/// Whether anyone may run `file` directly; always true on Windows.
+pub async fn is_executable(file: &Path) -> bool {
+    platform::is_executable(file).await
 }
 
 /// The file the bin at `link` runs, as an absolute path; `None` when `link` isn't a bin.
@@ -54,12 +71,24 @@ mod platform {
     use crate::relative_target;
 
     pub(super) async fn link_bin(source: &Path, link: &Path) -> io::Result<()> {
-        force_symlink(&relative_target(link, source), link, LinkKind::File).await?;
+        force_symlink(&relative_target(link, source), link, LinkKind::File).await
+    }
+
+    pub(super) async fn refresh_bins(_bin_dir: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) async fn make_executable(source: &Path) {
         if let Ok(metadata) = fs::metadata(source).await {
             let mode = metadata.permissions().mode() | 0o111;
             let _ = fs::set_permissions(source, std::fs::Permissions::from_mode(mode)).await;
         }
-        Ok(())
+    }
+
+    pub(super) async fn is_executable(file: &Path) -> bool {
+        fs::metadata(file)
+            .await
+            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
     }
 
     pub(super) async fn bin_target(link: &Path) -> Option<PathBuf> {
@@ -81,22 +110,21 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use std::io::{self, Read};
+    use std::io;
     use std::path::{Path, PathBuf};
 
-    use crate::links::{ensure_dir_inner, remove_entry_inner};
+    use crate::context::PathContext;
+    use crate::links::{ensure_parent_dir, remove_entry_inner};
     use crate::{normalize_lexically, relative_target, shims, write::write_if_changed_inner};
 
     const SHIM_EXTENSIONS: [&str; 2] = ["cmd", "ps1"];
 
     pub(super) async fn link_bin(source: &Path, link: &Path) -> io::Result<()> {
-        if let Some(parent) = link.parent() {
-            ensure_dir_inner(parent).await?;
-        }
+        ensure_parent_dir(link).await?;
         let target = relative_target(link, source)
             .to_string_lossy()
             .replace('\\', "/");
-        let program = shims::shebang_program(&first_line(source));
+        let program = shims::program_for(source);
         let program = program.as_ref();
         write_if_changed_inner(
             &link.with_extension("cmd"),
@@ -110,6 +138,22 @@ mod platform {
         .await?;
         write_if_changed_inner(link, shims::sh(&target, program).as_bytes()).await?;
         Ok(())
+    }
+
+    pub(super) async fn refresh_bins(bin_dir: &Path) -> io::Result<()> {
+        for name in crate::bin_names(bin_dir).await? {
+            let link = bin_dir.join(name);
+            if let Some(target) = bin_target(&link).await {
+                link_bin(&target, &link).await.at("link bin", &link)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn make_executable(_source: &Path) {}
+
+    pub(super) async fn is_executable(_file: &Path) -> bool {
+        true
     }
 
     pub(super) async fn bin_target(link: &Path) -> Option<PathBuf> {
@@ -134,15 +178,6 @@ mod platform {
 
     pub(super) fn bin_command(bin_dir: &Path, name: &str) -> PathBuf {
         bin_dir.join(format!("{name}.cmd"))
-    }
-
-    fn first_line(source: &Path) -> String {
-        let mut head = [0; 256];
-        let read = std::fs::File::open(source)
-            .and_then(|mut file| file.read(&mut head))
-            .unwrap_or(0);
-        let head = String::from_utf8_lossy(&head[..read]);
-        head.lines().next().unwrap_or_default().to_string()
     }
 }
 
@@ -181,9 +216,33 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_a_bin_linked_before_its_file_was_built_runs_after_a_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tool/dist/cli.js");
+        let bin_dir = dir.path().join("node_modules/.bin");
+        link_bin(&source, &bin_dir.join("tool")).await.unwrap();
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let script = "#!/usr/bin/env -S node --no-warnings\nconsole.log(process.execArgv[0]);\n";
+        std::fs::write(&source, script).unwrap();
+        make_executable(&source).await;
+
+        refresh_bins(&bin_dir).await.unwrap();
+
+        let output = std::process::Command::new(bin_command(&bin_dir, "tool"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "--no-warnings",
+            "{output:?}"
+        );
+        refresh_bins(&dir.path().join("missing")).await.unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_bin_targets_become_executable() {
+    async fn test_make_executable_adds_only_the_executable_bits() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -191,9 +250,9 @@ mod tests {
         std::fs::write(&source, "").unwrap();
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o640)).unwrap();
 
-        link_bin(&source, &dir.path().join(".bin/cli"))
-            .await
-            .unwrap();
+        assert!(!is_executable(&source).await);
+        make_executable(&source).await;
+        assert!(is_executable(&source).await);
 
         let mode = std::fs::metadata(&source).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o751);

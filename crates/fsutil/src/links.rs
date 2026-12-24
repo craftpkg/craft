@@ -3,10 +3,15 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::fs;
+use tokio::sync::Mutex;
 
 use crate::context::PathContext;
+use crate::protect::check_removable;
 
 static STAGING_COUNTER: AtomicUsize = AtomicUsize::new(0);
+/// Held while a symlink is replaced by a directory, so that a concurrent writer that saw the
+/// symlink too doesn't remove the new directory.
+static REPLACING_SYMLINK: Mutex<()> = Mutex::const_new(());
 
 /// Removes whatever is at `path` without following it: a file, a directory tree, or a symlink,
 /// including one whose target no longer exists. Returns whether anything was there.
@@ -20,6 +25,7 @@ pub(crate) async fn remove_entry_inner(path: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
+    check_removable(path)?;
 
     let result = if metadata.is_dir() {
         fs::remove_dir_all(path).await
@@ -55,6 +61,50 @@ pub(crate) async fn ensure_dir_inner(path: &Path) -> io::Result<()> {
     }
     remove_entry_inner(path).await?;
     fs::create_dir_all(path).await
+}
+
+/// [`ensure_dir`], also replacing a symlink to a directory, whose target is left alone.
+pub async fn ensure_real_dir(path: &Path) -> io::Result<()> {
+    ensure_real_dir_inner(path)
+        .await
+        .at("create directory", path)
+}
+
+async fn ensure_real_dir_inner(path: &Path) -> io::Result<()> {
+    if is_symlink(path).await {
+        let _guard = REPLACING_SYMLINK.lock().await;
+        if is_symlink(path).await {
+            remove_link_or_file(path).await?;
+            return fs::create_dir_all(path).await;
+        }
+    }
+    ensure_dir_inner(path).await
+}
+
+/// Creates the directory a `node_modules` entry goes into. Its `@scope` and `.bin` directories
+/// must be real ones: through a symlink, writing an entry would replace files elsewhere.
+pub(crate) async fn ensure_parent_dir(entry: &Path) -> io::Result<()> {
+    let Some(parent) = entry.parent() else {
+        return Ok(());
+    };
+    let is_scope_or_bins = parent.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name == ".bin" || name.starts_with('@')
+    });
+    let is_in_node_modules = parent
+        .parent()
+        .is_some_and(|dir| dir.ends_with("node_modules"));
+    if is_scope_or_bins && is_in_node_modules {
+        ensure_real_dir_inner(parent).await
+    } else {
+        ensure_dir_inner(parent).await
+    }
+}
+
+async fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_symlink())
 }
 
 /// Points `link` at the directory `target`, replacing whatever `link` was.
@@ -126,9 +176,7 @@ pub(crate) enum LinkKind {
 /// Creates the link under a unique staging name and renames it over `link`, so concurrent
 /// writers and stale or dangling entries never surface as `EEXIST`.
 pub(crate) async fn force_symlink(target: &Path, link: &Path, kind: LinkKind) -> io::Result<()> {
-    if let Some(parent) = link.parent() {
-        ensure_dir_inner(parent).await?;
-    }
+    ensure_parent_dir(link).await?;
     let staging = staging_path(link);
     create_symlink(target, &staging, kind).await?;
 
@@ -175,6 +223,7 @@ async fn move_into_place(staging: &Path, link: &Path) -> io::Result<()> {
         match moved {
             Ok(()) if fs::symlink_metadata(staging).await.is_err() => return Ok(()),
             Ok(()) => {}
+            Err(error) if crate::protect::is_refusal(&error) => return Err(error),
             Err(error) => last_error = Some(error),
         }
         tokio::time::sleep(std::time::Duration::from_millis(attempt)).await;
@@ -306,6 +355,38 @@ mod tests {
 
         assert!(node_modules.join(".bin").is_dir());
         assert!(node_modules.join("@types/node").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_scoped_links_never_go_through_a_symlinked_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let packages = dir.path().join("packages");
+        let scope = dir.path().join("node_modules/@acme");
+        std::fs::create_dir_all(scope.parent().unwrap()).unwrap();
+        for number in 0..32 {
+            let package = packages.join(format!("p{number}"));
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join("index.js"), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&packages, &scope).unwrap();
+
+        let tasks: Vec<_> = (0..32)
+            .map(|number| {
+                let target = packages.join(format!("p{number}"));
+                let link = scope.join(format!("p{number}"));
+                tokio::spawn(async move { force_symlink_dir(&target, &link).await })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+
+        assert!(!scope.is_symlink());
+        for number in 0..32 {
+            assert!(packages.join(format!("p{number}/index.js")).is_file());
+            assert!(scope.join(format!("p{number}/index.js")).is_file());
+        }
     }
 
     #[tokio::test]

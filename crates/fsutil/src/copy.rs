@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use crate::context::PathContext;
-use crate::links::remove_entry_inner;
+use crate::links::{ensure_parent_dir, remove_entry_inner};
 
 static STAGING_COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// The cheapest method that has worked so far this process; once cloning or hardlinking fails
@@ -57,9 +57,9 @@ async fn import_dir_inner(source: &Path, dest: &Path, allow_hardlinks: bool) -> 
 
     match tokio::fs::rename(&staging, dest).await {
         Ok(()) => Ok(()),
-        Err(_) if dest.exists() => remove_entry_inner(&staging).await.map(|_| ()),
+        Err(_) if dest.exists() => tokio::fs::remove_dir_all(&staging).await,
         Err(error) => {
-            remove_entry_inner(&staging).await?;
+            tokio::fs::remove_dir_all(&staging).await?;
             Err(error)
         }
     }
@@ -75,7 +75,10 @@ pub async fn replace_with_copy(source: &Path, dest: &Path, excluded: &[&str]) ->
 
 async fn replace_with_copy_inner(source: &Path, dest: &Path, excluded: &[&str]) -> io::Result<()> {
     let staging = stage(source, dest, excluded, Import::FromSource).await?;
-    remove_entry_inner(dest).await?;
+    if let Err(error) = remove_entry_inner(dest).await {
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+        return Err(error);
+    }
     tokio::fs::rename(&staging, dest).await
 }
 
@@ -86,7 +89,7 @@ async fn stage(
     import: Import,
 ) -> io::Result<PathBuf> {
     let parent = dest.parent().unwrap_or(Path::new("."));
-    tokio::fs::create_dir_all(parent).await?;
+    ensure_parent_dir(dest).await?;
     let staging = parent.join(format!(
         ".import-{}-{}",
         std::process::id(),
@@ -106,7 +109,7 @@ async fn stage(
     .map_err(io::Error::other)?;
 
     if let Err(error) = copied {
-        remove_entry_inner(&staging).await?;
+        let _ = tokio::fs::remove_dir_all(&staging).await;
         return Err(error);
     }
     Ok(staging)

@@ -27,9 +27,10 @@ impl CraftManager {
                 optional,
                 peer,
                 ignore_scripts,
+                workspace_root,
             } => {
                 AddPackageActor::with(
-                    context,
+                    targeted(context, workspace_root),
                     AddActorPayload {
                         packages,
                         is_dev: dev,
@@ -37,12 +38,17 @@ impl CraftManager {
                         is_optional: optional,
                         is_peer: peer,
                         ignore_scripts,
+                        workspace_root,
                     },
                 )
                 .run()
                 .await
             }
-            Action::Remove { packages } => {
+            Action::Remove {
+                packages,
+                workspace_root,
+            } => {
+                let context = targeted(context, workspace_root);
                 RemovePackageActor::with(context, RemoveActorPayload { packages })
                     .run()
                     .await
@@ -79,7 +85,12 @@ impl CraftManager {
                 };
                 DlxActor::with(context, payload).run().await
             }
-            Action::Update { packages, latest } => {
+            Action::Update {
+                packages,
+                latest,
+                workspace_root,
+            } => {
+                let context = targeted(context, workspace_root);
                 UpdateActor::with(context, UpdatePayload { packages, latest })
                     .run()
                     .await
@@ -124,6 +135,14 @@ impl CraftManager {
                 InstallActor::with(context, options).run().await
             }
         }
+    }
+}
+
+fn targeted(context: Context, workspace_root: bool) -> Context {
+    if workspace_root {
+        context.targeting_root()
+    } else {
+        context
     }
 }
 
@@ -205,6 +224,7 @@ mod tests {
         temp_manager(&temp_dir)
             .handle_command(Action::Remove {
                 packages: vec!["ms".to_string()],
+                workspace_root: false,
             })
             .await?;
 

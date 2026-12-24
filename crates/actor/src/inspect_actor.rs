@@ -1,16 +1,22 @@
 use std::collections::{BTreeMap, HashSet};
 
 use contract::{Actor, Context, LockfileError, Result};
-use lockfile::{LockedDependency, LockedPackage, Lockfile};
+use lockfile::{
+    Importer, LOCAL_LINK_PREFIX, LockedDependency, LockedPackage, Lockfile, ROOT_IMPORTER,
+};
+use package::Workspace;
+
+use crate::active_workspace::ActiveWorkspace;
+use crate::lock_state::locked_importer;
 
 /// How many dependency chains `craft why` prints per version before summarizing the rest.
 const MAX_PATHS_PER_VERSION: usize = 10;
 
 #[derive(Debug)]
 pub enum InspectPayload {
-    /// `craft list`: the project's dependencies, `depth` levels deep.
+    /// `craft list`: the current package's dependencies, `depth` levels deep.
     List { depth: usize },
-    /// `craft why <name>`: every chain of dependencies that installs `name`.
+    /// `craft why <name>`: every chain of dependencies of the current package that installs `name`.
     Why { name: String },
 }
 
@@ -26,12 +32,26 @@ impl Actor<InspectPayload> for InspectActor {
     }
 
     async fn run(&self) -> Result<()> {
-        let lockfile = Lockfile::load(&self.context.cwd)
+        let has_workspace = Workspace::is_declared_in(&self.context.root);
+        let active = has_workspace
+            .then(|| ActiveWorkspace::discover(&self.context))
+            .transpose()?;
+        let target = active
+            .as_ref()
+            .map_or(ROOT_IMPORTER, |active| &active.target);
+        let lockfile = Lockfile::load(&self.context.root)
             .await?
             .ok_or(LockfileError::Missing)?;
+        let importer = locked_importer(&lockfile, target)?;
         let lines = match &self.payload {
-            InspectPayload::List { depth } => list(&lockfile, *depth),
-            InspectPayload::Why { name } => why(&lockfile, name),
+            InspectPayload::List { depth } => list(&lockfile, importer, *depth),
+            InspectPayload::Why { name } => {
+                let member = active
+                    .as_ref()
+                    .and_then(|active| active.workspace.by_name(name));
+                let link = member.map(|member| format!("{LOCAL_LINK_PREFIX}{}", member.dir));
+                why(&lockfile, importer, name, link.as_deref())
+            }
         };
         for line in lines {
             println!("{line}");
@@ -40,11 +60,11 @@ impl Actor<InspectPayload> for InspectActor {
     }
 }
 
-/// The project's dependencies by section, each followed by its own dependencies down to
+/// The importer's dependencies by section, each followed by its own dependencies down to
 /// `depth`, drawn as a tree.
-fn list(lockfile: &Lockfile, depth: usize) -> Vec<String> {
+fn list(lockfile: &Lockfile, importer: Option<&Importer>, depth: usize) -> Vec<String> {
     let mut lines = Vec::new();
-    for (section, roots) in sections(lockfile) {
+    for (section, roots) in sections(importer) {
         if roots.is_empty() {
             continue;
         }
@@ -111,14 +131,21 @@ fn tree<'a>(
     }
 }
 
-/// Every chain from the project to a package called `name`, grouped by installed version.
-fn why(lockfile: &Lockfile, name: &str) -> Vec<String> {
+/// Every chain from the importer to a package called `name`, grouped by installed version. `link` is
+/// what the lockfile records for a link to the workspace package of that name, if there is one.
+fn why(
+    lockfile: &Lockfile,
+    importer: Option<&Importer>,
+    name: &str,
+    link: Option<&str>,
+) -> Vec<String> {
     let mut search = PathSearch {
         lockfile,
         target: name,
+        target_link: link,
         paths: BTreeMap::new(),
     };
-    for (section, roots) in sections(lockfile) {
+    for (section, roots) in sections(importer) {
         for (root_name, key) in roots {
             let mut chain = vec![describe(lockfile, root_name, key)];
             let mut visited = HashSet::from([key.as_str()]);
@@ -148,6 +175,7 @@ fn why(lockfile: &Lockfile, name: &str) -> Vec<String> {
 struct PathSearch<'a> {
     lockfile: &'a Lockfile,
     target: &'a str,
+    target_link: Option<&'a str>,
     paths: BTreeMap<String, Vec<String>>,
 }
 
@@ -160,20 +188,24 @@ impl<'a> PathSearch<'a> {
         chain: &mut Vec<String>,
         visited: &mut HashSet<&'a str>,
     ) {
-        let Some(package) = self.lockfile.packages.get(key) else {
-            return;
+        let package = self.lockfile.packages.get(key);
+        let version = match package {
+            Some(package) => package.version.clone(),
+            None => match link_label(key) {
+                Some(label) => label,
+                None => return,
+            },
         };
-        let is_target = edge_name == self.target || package.name == self.target;
+        let is_target = edge_name == self.target
+            || package.is_some_and(|package| package.name == self.target)
+            || self.target_link == Some(key);
         if is_target {
             let rendered = format!("{section}: {}", chain.join(" → "));
-            self.paths
-                .entry(package.version.clone())
-                .or_default()
-                .push(rendered);
+            self.paths.entry(version).or_default().push(rendered);
             return;
         }
 
-        for (name, child_key, _) in children(package) {
+        for (name, child_key, _) in package.into_iter().flat_map(children) {
             if !visited.insert(child_key.as_str()) {
                 continue;
             }
@@ -209,14 +241,17 @@ fn children(package: &LockedPackage) -> Vec<(&String, &String, Option<&'static s
     children
 }
 
-fn sections(lockfile: &Lockfile) -> Vec<(&'static str, Vec<(&String, &String)>)> {
-    let Some(root) = lockfile.root() else {
+fn sections(importer: Option<&Importer>) -> Vec<(&'static str, Vec<(&String, &String)>)> {
+    let Some(importer) = importer else {
         return Vec::new();
     };
     vec![
-        ("dependencies", entries(&root.dependencies)),
-        ("devDependencies", entries(&root.dev_dependencies)),
-        ("optionalDependencies", entries(&root.optional_dependencies)),
+        ("dependencies", entries(&importer.dependencies)),
+        ("devDependencies", entries(&importer.dev_dependencies)),
+        (
+            "optionalDependencies",
+            entries(&importer.optional_dependencies),
+        ),
     ]
 }
 
@@ -227,8 +262,12 @@ fn entries(dependencies: &BTreeMap<String, LockedDependency>) -> Vec<(&String, &
         .collect()
 }
 
-/// `name version`, with the package name when it is installed under an alias.
+/// `name version`, with the package name when it is installed under an alias, or where a workspace
+/// package is linked from.
 fn describe(lockfile: &Lockfile, name: &str, key: &str) -> String {
+    if let Some(label) = link_label(key) {
+        return format!("{name} {label}");
+    }
     match lockfile.packages.get(key) {
         Some(package) if package.name != name => {
             format!("{name} (npm:{}@{})", package.name, package.version)
@@ -238,10 +277,16 @@ fn describe(lockfile: &Lockfile, name: &str, key: &str) -> String {
     }
 }
 
+/// `(workspace: packages/ui)` for a link to a workspace package.
+fn link_label(key: &str) -> Option<String> {
+    let dir = key.strip_prefix(LOCAL_LINK_PREFIX)?;
+    Some(format!("(workspace: {dir})"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lockfile::{Importer, LockedSource, ROOT_IMPORTER};
+    use lockfile::{Importer, LockedSource};
 
     fn lockfile() -> Lockfile {
         let registry = |name: &str| LockedSource::Registry {
@@ -295,10 +340,20 @@ mod tests {
         lockfile
     }
 
+    fn list_root(depth: usize) -> Vec<String> {
+        let lockfile = lockfile();
+        list(&lockfile, lockfile.importer(ROOT_IMPORTER), depth)
+    }
+
+    fn why_root(name: &str) -> Vec<String> {
+        let lockfile = lockfile();
+        why(&lockfile, lockfile.importer(ROOT_IMPORTER), name, None)
+    }
+
     #[test]
     fn test_lists_direct_dependencies_by_section() {
         assert_eq!(
-            list(&lockfile(), 0),
+            list_root(0),
             [
                 "dependencies:",
                 "debug 4.4.0",
@@ -313,7 +368,7 @@ mod tests {
 
     #[test]
     fn test_lists_a_tree_to_the_requested_depth() {
-        let lines = list(&lockfile(), 2);
+        let lines = list_root(2);
         let ui = lines.iter().position(|line| line == "ui 1.0.0").unwrap();
         assert_eq!(
             lines[ui + 1..ui + 4],
@@ -328,7 +383,7 @@ mod tests {
     #[test]
     fn test_explains_every_chain_to_a_package() {
         assert_eq!(
-            why(&lockfile(), "ms"),
+            why_root("ms"),
             [
                 "ms 2.0.0",
                 "  devDependencies: ms 2.0.0",
@@ -337,6 +392,6 @@ mod tests {
                 "  dependencies: ui 1.0.0 → debug 4.4.0 → ms 2.1.3",
             ]
         );
-        assert_eq!(why(&lockfile(), "lodash"), ["lodash is not installed"]);
+        assert_eq!(why_root("lodash"), ["lodash is not installed"]);
     }
 }

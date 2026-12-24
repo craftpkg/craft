@@ -8,7 +8,7 @@ use serde_json::{Map, Serializer, Value};
 const DEFAULT_INDENT: &str = "  ";
 const BYTE_ORDER_MARK: char = '\u{feff}';
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DependencySection {
     Dependencies,
     DevDependencies,

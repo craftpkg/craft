@@ -5,6 +5,8 @@ use contract::{Actor, Context, PackageError, Result, ScriptError};
 use package::PackageJson;
 use process::{Process, ScriptPackage};
 
+use crate::scripts::ensure_executable;
+
 #[derive(Debug)]
 pub struct RunScriptActorPayload {
     pub script: String,
@@ -33,7 +35,7 @@ impl Actor<RunScriptActorPayload> for RunScriptActor {
     /// bin of that name, the way `npm run` and `npx` resolve them.
     async fn run(&self) -> Result<()> {
         let name = &self.payload.script;
-        let manifest = read_manifest(&self.context.package_json_path()).await?;
+        let manifest = read_manifest(&self.context.project_package_json()).await?;
         let scripts = manifest
             .as_ref()
             .and_then(|manifest| manifest.scripts.clone())
@@ -43,10 +45,14 @@ impl Actor<RunScriptActorPayload> for RunScriptActor {
         if runs_script {
             return self.run_lifecycle(name, &scripts, manifest.as_ref()).await;
         }
-        if let Some(bin) = find_bin(&self.context.cwd, name) {
+        if let Some(bin) = find_bin(&self.context.invocation_dir, name) {
+            ensure_executable(name, &bin).await?;
             debug::info!("Running bin {}", bin.display());
             let process = Process::new(&bin).args(&self.payload.args);
-            return self.run_process(name, process, manifest.as_ref()).await;
+            let dir = &self.context.invocation_dir;
+            return self
+                .run_process(name, process, dir, manifest.as_ref())
+                .await;
         }
         if self.payload.bin_only {
             return Err(ScriptError::BinNotFound { name: name.clone() }.into());
@@ -73,7 +79,7 @@ impl Actor<()> for ListScriptsActor {
 
     /// Prints each script with its command, as `npm run` does without a name.
     async fn run(&self) -> Result<()> {
-        let manifest = PackageJson::from_file(&self.context.package_json_path()).await?;
+        let manifest = PackageJson::from_file(&self.context.project_package_json()).await?;
         let mut scripts: Vec<(String, String)> =
             manifest.scripts.unwrap_or_default().into_iter().collect();
         if scripts.is_empty() {
@@ -111,14 +117,15 @@ impl RunScriptActor {
                 continue;
             };
             let command = if event == name {
-                process::with_args(script, &self.payload.args, &self.context.cwd)
+                process::with_args(script, &self.payload.args, &self.context.project)
             } else {
                 script.clone()
             };
 
             debug::info!("Running {}: {}", event, command);
             let process = Process::shell(&command).lifecycle(&event, script);
-            self.run_process(&event, process, manifest).await?;
+            self.run_process(&event, process, &self.context.project, manifest)
+                .await?;
         }
         Ok(())
     }
@@ -127,16 +134,17 @@ impl RunScriptActor {
         &self,
         name: &str,
         process: Process,
+        dir: &Path,
         manifest: Option<&PackageJson>,
     ) -> Result<()> {
-        let manifest_path = self.context.package_json_path();
+        let manifest_path = self.context.project_package_json();
         let package = ScriptPackage {
             name: manifest.and_then(|manifest| manifest.name.as_deref()),
             version: manifest.and_then(|manifest| manifest.version.as_deref()),
             manifest_path: &manifest_path,
         };
         let code = process
-            .script_env(&self.context.cwd, &self.context.cwd, &package)?
+            .script_env(dir, &self.context.invocation_dir, &package)?
             .run()
             .await?;
         if code != 0 {
@@ -158,15 +166,15 @@ async fn read_manifest(package_json_path: &Path) -> Result<Option<PackageJson>> 
     }
 }
 
-/// The nearest `node_modules/.bin/<name>`, searching from `cwd` up through its ancestors.
-fn find_bin(cwd: &Path, name: &str) -> Option<PathBuf> {
+/// The nearest `node_modules/.bin/<name>`, searching from `dir` up through its ancestors.
+fn find_bin(dir: &Path, name: &str) -> Option<PathBuf> {
     let is_plain_name = !name.is_empty() && !name.contains(['/', '\\']) && name != "..";
     if !is_plain_name {
         return None;
     }
 
-    cwd.ancestors()
-        .map(|dir| fsutil::bin_command(&dir.join("node_modules").join(".bin"), name))
+    dir.ancestors()
+        .map(|ancestor| fsutil::bin_command(&ancestor.join("node_modules").join(".bin"), name))
         .find(|bin| bin.is_file())
 }
 

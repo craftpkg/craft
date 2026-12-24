@@ -1,4 +1,5 @@
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use indicatif::{ProgressBar, ProgressStyle};
@@ -21,6 +22,7 @@ pub enum OutputMode {
 pub struct Reporter {
     mode: OutputMode,
     bar: Arc<Mutex<Option<ProgressBar>>>,
+    warned_once: Arc<Mutex<HashSet<String>>>,
 }
 
 impl std::fmt::Debug for Reporter {
@@ -42,6 +44,7 @@ impl Reporter {
         Self {
             mode,
             bar: Arc::new(Mutex::new(None)),
+            warned_once: Arc::default(),
         }
     }
 
@@ -81,6 +84,18 @@ impl Reporter {
         match self.lock().as_ref() {
             Some(bar) => bar.suspend(|| eprintln!("warning: {message}")),
             None => eprintln!("warning: {message}"),
+        }
+    }
+
+    /// [`Reporter::warn`], unless this message was already given through here.
+    pub fn warn_once(&self, message: String) {
+        let is_new = self
+            .warned_once
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(message.clone());
+        if is_new {
+            self.warn(message);
         }
     }
 

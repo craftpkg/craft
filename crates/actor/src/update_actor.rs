@@ -1,13 +1,15 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use contract::{Actor, Context, Pipeline, Result};
 use lockfile::Lockfile;
-use package::{DependencySpec, InstallPackage, PackageJson, ProjectManifest, VersionRequirement};
+use package::{DependencySpec, InstallPackage, ProjectManifest, VersionRequirement, validate_name};
 use pipeline::{InstallPipe, LinkerPipe};
-use resolver::{ArtifactSource, ResolvedArtifact};
+use resolver::{ArtifactSource, Edge, ResolvedArtifact};
 
-use crate::install_actor::{manifest_packages, manifest_specifiers};
-use crate::lock_state::{InstallMode, save_lockfile, with_lock_preference};
+use crate::active_workspace::ActiveWorkspace;
+use crate::install_actor::manifest_packages;
+use crate::lock_state::{InstallMode, save_lockfile, save_manifest_and_lockfile};
 use crate::outdated_actor::with_requirement;
 use crate::scripts::{run_install_scripts, script_policy};
 use crate::summary::{report_changes, report_installed};
@@ -21,7 +23,8 @@ pub struct UpdatePayload {
 }
 
 /// Re-resolves dependencies without their locked versions: within their specifiers, or to
-/// `latest` with the specifier rewritten in the same style.
+/// `latest` with the specifier rewritten in the same style. Links to other packages of the
+/// workspace stay as they are.
 pub struct UpdateActor {
     context: Context,
     payload: UpdatePayload,
@@ -34,11 +37,16 @@ impl Actor<UpdatePayload> for UpdateActor {
 
     async fn run(&self) -> Result<()> {
         let started = Instant::now();
-        let package_json_path = self.context.package_json_path();
-        let package_json = PackageJson::from_file(&package_json_path).await?;
+        for name in &self.payload.packages {
+            validate_name(name)?;
+        }
+        let package_json_path = self.context.project_package_json();
+        let active = ActiveWorkspace::load(&self.context)?;
+        active.warn_about_ignored_npmrc(&self.context);
+        active.warn_about_ignored_trust(&self.context);
         let mut manifest = ProjectManifest::open(&package_json_path).await?;
-        let lockfile = Lockfile::load(&self.context.cwd).await?;
-        let declared = manifest_packages(&package_json);
+        let lockfile = Lockfile::load(&self.context.root).await?;
+        let declared = manifest_packages(active.target_manifest()?);
 
         let unknown: Vec<&String> = self
             .payload
@@ -49,49 +57,90 @@ impl Actor<UpdatePayload> for UpdateActor {
         if let Some(name) = unknown.first() {
             anyhow::bail!("{name} is not a dependency of this project");
         }
+        let links = member_links(&active, &declared)?;
+        for name in &self.payload.packages {
+            if let Some(dir) = links.get(name) {
+                self.context.reporter.line(format!(
+                    "{name} is a workspace package ({dir}), so there is nothing to update"
+                ));
+            }
+        }
 
-        let packages: Vec<InstallPackage> = declared
-            .iter()
-            .cloned()
-            .map(|package| self.request(package, lockfile.as_ref()))
-            .collect();
+        let mut importers = active.requests(lockfile.as_ref(), false);
+        for importer in &mut importers {
+            if importer.id == active.target {
+                let packages = std::mem::take(&mut importer.packages);
+                importer.packages = packages
+                    .into_iter()
+                    .map(|package| {
+                        if links.contains_key(&package.name) {
+                            package
+                        } else {
+                            self.request(package)
+                        }
+                    })
+                    .collect();
+            }
+        }
         let updates_everything = self.payload.packages.is_empty();
-        let preferred = lockfile.as_ref().filter(|_| !updates_everything);
-        let graph = InstallPipe::new(&self.context, packages)
-            .with_lockfile(preferred)
+        let refreshed = lockfile
+            .as_ref()
+            .filter(|_| updates_everything)
+            .map_or_else(BTreeSet::new, |lockfile| {
+                lockfile.reachable_from(&active.target)
+            });
+        let graph = InstallPipe::new(&self.context, &active.workspace, importers)
+            .with_lockfile(lockfile.as_ref(), &refreshed)
             .into_graph()
             .await?;
         LinkerPipe::new(&self.context, graph.clone()).run().await?;
-        let policy = script_policy(&package_json, false);
-        run_install_scripts(&self.context, graph.clone(), &package_json, &policy, false).await?;
+        let policy = script_policy(active.root_manifest()?, false);
+        run_install_scripts(&self.context, graph.clone(), &active, &policy, false).await?;
 
-        let mut specifiers = manifest_specifiers(&package_json);
+        let mut specifiers = active.specifiers();
+        let mut is_manifest_changed = false;
         if self.payload.latest {
+            let dependencies: &[Edge] = graph
+                .importers
+                .get(&active.target)
+                .map_or(&[], |project| &project.dependencies);
+            let target_specifiers = specifiers.entry(active.target.clone()).or_default();
             for package in declared
                 .iter()
                 .filter(|package| self.is_target(&package.name))
             {
-                let Some(root) = graph.roots.iter().find(|root| root.name == package.name) else {
+                let resolved = dependencies
+                    .iter()
+                    .find(|edge| edge.name == package.name)
+                    .and_then(|edge| edge.target.package());
+                let Some(node_id) = resolved else {
                     continue;
                 };
                 let Some(old_spec) = &package.version else {
                     continue;
                 };
-                let artifact = &graph.target(root)?.artifact;
+                let artifact = &graph.node(node_id)?.artifact;
                 let Some(spec) = rewritten_spec(&package.name, old_spec, artifact) else {
                     continue;
                 };
+                let spec = active.registry_spec(&package.name, spec)?;
+                is_manifest_changed |= &spec != old_spec;
                 manifest.set_dependency(package.section(), &package.name, &spec);
-                specifiers.insert(package.name.clone(), spec);
+                target_specifiers.insert(package.name.clone(), spec);
             }
-            manifest.save().await?;
         }
 
         let mode = InstallMode {
+            workspace: &active.workspace,
             policy: &policy,
             production: false,
+            kept_dev: Vec::new(),
         };
-        let installed_lockfile = save_lockfile(&self.context, &graph, &specifiers, &mode).await?;
+        let installed_lockfile = if is_manifest_changed {
+            save_manifest_and_lockfile(&self.context, &manifest, &graph, &specifiers, &mode).await?
+        } else {
+            save_lockfile(&self.context, &graph, &specifiers, &mode).await?
+        };
         report_changes(&self.context, lockfile.as_ref(), &installed_lockfile);
         report_installed(&self.context, &graph, started);
         Ok(())
@@ -106,9 +155,9 @@ impl UpdateActor {
 
     /// Targets resolve without the lockfile (to `latest` with `--latest`); the rest keep their
     /// locked versions.
-    fn request(&self, package: InstallPackage, lockfile: Option<&Lockfile>) -> InstallPackage {
+    fn request(&self, package: InstallPackage) -> InstallPackage {
         if !self.is_target(&package.name) {
-            return with_lock_preference(lockfile, package);
+            return package;
         }
         let is_registry_dependency =
             DependencySpec::parse(&package.name, package.version.as_deref())
@@ -124,6 +173,24 @@ impl UpdateActor {
         }
         .without_lock()
     }
+}
+
+/// The `declared` dependencies of the target that link to a member, with its directory. One with
+/// a `workspace:` spec that no member meets is left for the install to report.
+fn member_links(
+    active: &ActiveWorkspace,
+    declared: &[InstallPackage],
+) -> Result<BTreeMap<String, String>> {
+    let target = active.target_package()?;
+    let links = declared.iter().filter_map(|package| {
+        let spec = package.version.as_deref()?;
+        let member = active
+            .workspace
+            .local_target(target, &package.name, spec)
+            .ok()??;
+        Some((package.name.clone(), member.dir.clone()))
+    });
+    Ok(links.collect())
 }
 
 /// The new specifier for a dependency moved to `artifact`, in the old one's style: exact stays

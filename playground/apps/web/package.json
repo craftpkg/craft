@@ -1,0 +1,14 @@
+{
+  "name": "web",
+  "version": "1.0.0",
+  "private": true,
+  "main": "src/index.js",
+  "scripts": {
+    "build": "node -e \"console.log('building web')\"",
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@playground/ui": "workspace:^",
+    "ms": "^2.1.3"
+  }
+}

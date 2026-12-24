@@ -89,18 +89,15 @@ impl Default for RegistryConfig {
 }
 
 impl RegistryConfig {
-    /// Reads `~/.npmrc` (or `NPM_CONFIG_USERCONFIG`) then `<project>/.npmrc`, each overriding
-    /// the last, then `npm_config_*` variables; `${VAR}` in values is taken from `env`.
-    pub fn load(
-        project_dir: &Path,
-        user_home: Option<&Path>,
-        env: &HashMap<String, String>,
-    ) -> Self {
+    /// Reads `~/.npmrc` (or `NPM_CONFIG_USERCONFIG`), then the `.npmrc` of the project or workspace
+    /// at `root`, then `npm_config_*` variables, each overriding the last; `${VAR}` in values is
+    /// taken from `env`.
+    pub fn load(root: &Path, user_home: Option<&Path>, env: &HashMap<String, String>) -> Self {
         let mut config = Self::default();
         let user_config = env_value(env, "npm_config_userconfig")
             .map(PathBuf::from)
             .or_else(|| user_home.map(|home| home.join(".npmrc")));
-        for path in user_config.iter().chain([&project_dir.join(".npmrc")]) {
+        for path in user_config.into_iter().chain([root.join(".npmrc")]) {
             if let Ok(content) = std::fs::read_to_string(path) {
                 config.apply_npmrc(&content, env);
             }

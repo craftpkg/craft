@@ -177,3 +177,19 @@ fn add_then_remove_leaves_package_json_unchanged() {
 
     assert_eq!(project.read_file("package.json"), original);
 }
+
+#[test]
+fn adds_a_package_with_the_projects_own_name() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("react", "19.2.0"));
+    let project = Project::new(&registry, json!({ "name": "react", "version": "1.0.0" }));
+
+    for literal in ["react", "react@^19.0.0", "react@latest"] {
+        project.craft().args(["add", literal]).assert().success();
+
+        assert_eq!(project.required_version("react"), Ok("19.2.0".to_string()));
+        project.craft().arg("ci").assert().success();
+    }
+
+    assert_eq!(project.package_json()["dependencies"]["react"], "^19.2.0");
+}

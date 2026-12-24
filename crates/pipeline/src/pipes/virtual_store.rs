@@ -1,6 +1,7 @@
+use std::io;
 use std::path::{Path, PathBuf};
 
-use resolver::{ArtifactSource, NodeId, ResolvedArtifact, short_hash};
+use resolver::{ArtifactSource, NodeId, ResolvedArtifact, path_segment, short_hash};
 
 pub const VIRTUAL_STORE_DIR: &str = ".craft";
 /// The hidden hoisting directory inside the virtual store; never a package entry itself.
@@ -14,8 +15,8 @@ const BUILT_MARKER: &str = ".built";
 /// filesystem name limits.
 const MAX_ENTRY_NAME_LENGTH: usize = 120;
 
-/// The project's `node_modules/.craft`: one directory per resolved package, holding the package
-/// itself plus links to its dependencies, all inside the project.
+/// The `node_modules/.craft` of the project or workspace root: one directory per resolved
+/// package, holding the package itself plus links to its dependencies.
 pub(crate) struct VirtualStore {
     root: PathBuf,
 }
@@ -62,14 +63,25 @@ impl VirtualStore {
     }
 }
 
+/// Forgets what the root's `node_modules` was laid out from: until a command that changes it
+/// completes, it may match neither the old lockfile nor the new one.
+pub async fn forget_installed_state(root_node_modules: &Path) -> io::Result<()> {
+    let virtual_store = root_node_modules.join(VIRTUAL_STORE_DIR);
+    // What a symlink leads to isn't craft's, and linking replaces the symlink.
+    if !virtual_store.is_symlink() {
+        fsutil::remove_entry(&virtual_store.join(INSTALLED_STATE)).await?;
+    }
+    Ok(())
+}
+
 /// The instance id for registry packages — `<name>@<version>`, plus `_<peer>@<version>` for
 /// each resolved peer — with `/` escaped (`@scope/x` → `@scope+x`); other sources are told apart
 /// by a hash of their id.
 pub(crate) fn entry_name(node_id: &NodeId, artifact: &ResolvedArtifact) -> String {
-    let name = artifact.name.replace('/', "+");
+    let name = path_segment(&artifact.name);
     let source_hash = || short_hash(&node_id.to_string());
     let entry = match &artifact.source {
-        ArtifactSource::Registry { .. } => node_id.to_string().replace('/', "+"),
+        ArtifactSource::Registry { .. } => path_segment(node_id.as_str()),
         ArtifactSource::Tarball { .. } => format!("{name}@tarball+{}", source_hash()),
         ArtifactSource::LocalTarball { .. } | ArtifactSource::Directory { .. } => {
             format!("{name}@file+{}", source_hash())

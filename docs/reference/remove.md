@@ -8,7 +8,13 @@ craft remove [OPTIONS] <PACKAGES>...
 
 Aliases: `craft rm`, `craft uninstall`, `craft un`.
 
-Takes the [global options](./cli#global-options).
+## Options
+
+| Option | Does |
+| --- | --- |
+| `-w`, `--workspace-root` | Remove from the workspace root's `package.json` instead of the current package's |
+
+Plus the [global options](./cli#global-options).
 
 ## Behaviour
 
@@ -18,6 +24,12 @@ Takes the [global options](./cli#global-options).
 - A package that isn't a dependency produces a warning, and nothing changes:
   ```text
   warning: lodash is not a dependency of this project
+  ```
+
+- In a [workspace](/guide/workspaces#remove-dependencies), packages that other members use stay installed.
+- When a package that stays needs a removed one as a peer, craft warns. Run `craft install` before you commit:
+  ```text
+  warning: react-dom needs peer react, which you removed; run `craft install` to update craft.lock
   ```
 
 ## Example

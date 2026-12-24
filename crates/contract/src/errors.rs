@@ -56,15 +56,40 @@ pub enum ContextError {
 }
 
 #[derive(Error, Debug)]
+pub enum WorkspaceError {
+    #[error("invalid workspaces pattern \"{pattern}\": {reason}")]
+    InvalidPattern { pattern: String, reason: String },
+
+    #[error("two workspace packages are named {name}: {first} and {second}")]
+    DuplicateName {
+        name: String,
+        first: String,
+        second: String,
+    },
+
+    #[error("{dependency} doesn't match {dir} ({version})")]
+    VersionMismatch {
+        dependency: String,
+        dir: String,
+        version: String,
+    },
+
+    #[error("{dependency} is not a package in this workspace")]
+    NotAMember { dependency: String },
+
+    #[error("{dependency} is the package itself")]
+    SelfDependency { dependency: String },
+}
+
+#[derive(Error, Debug)]
 pub enum SpecError {
     #[error("invalid dependency spec: {dependency}")]
     Invalid { dependency: String },
 
-    #[error("{kind} dependencies are not supported yet: {dependency}")]
-    Unsupported {
-        kind: &'static str,
-        dependency: String,
-    },
+    #[error(
+        "{dependency} can't be installed: workspace: only works in the packages of the workspace"
+    )]
+    OutsideWorkspace { dependency: String },
 }
 
 #[derive(Error, Debug)]
@@ -88,6 +113,9 @@ pub enum ScriptError {
         "no {name} in node_modules/.bin; add the package that provides it, or try `craft dlx {name}`"
     )]
     BinNotFound { name: String },
+
+    #[error("{name} isn't executable; run \"{command}\" or let the package's build set it")]
+    NotExecutable { name: String, command: String },
 
     #[error("{package} has no bin named {name}; it provides: {}", .available.join(", "))]
     NoSuchBin {
@@ -120,6 +148,9 @@ pub enum LockfileError {
         "craft.lock has lockfileVersion {found}, but this craft reads up to {supported}; upgrade craft"
     )]
     UnsupportedVersion { found: u32, supported: u32 },
+
+    #[error("{path} is inside the workspace at {root}; remove it")]
+    Stray { path: String, root: String },
 }
 
 #[derive(Error, Debug)]
@@ -142,6 +173,29 @@ pub enum PackageError {
 
     #[error("package.json must contain a JSON object")]
     NotAnObject,
+
+    #[error("invalid package name \"{name}\"")]
+    InvalidName { name: String },
+
+    #[error("invalid package name \"{name}\" in the dependencies of {listed_by}")]
+    InvalidDependencyName { name: String, listed_by: String },
+}
+
+#[derive(Error, Debug)]
+pub enum PeerError {
+    #[error("these packages need each other as dependencies and as peers in a loop that never ends: {}", shortened(.packages))]
+    EndlessNesting { packages: Vec<String> },
+}
+
+/// The first few names, and how many more there are.
+fn shortened(names: &[String]) -> String {
+    const SHOWN: usize = 6;
+    let shown = names[..names.len().min(SHOWN)].join(", ");
+    let hidden = names.len().saturating_sub(SHOWN);
+    if hidden == 0 {
+        return shown;
+    }
+    format!("{shown} and {hidden} more")
 }
 
 fn available_scripts(available: &[String]) -> String {

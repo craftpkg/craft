@@ -31,4 +31,6 @@ $ craft why left-pad
 left-pad is not installed
 ```
 
+In a [workspace](/guide/workspaces), the chains start from the package you are in, and stop at a link to another member. A package that only other members use is `not installed`.
+
 Like [`craft list`](./list), `craft why` reads only `craft.lock`.

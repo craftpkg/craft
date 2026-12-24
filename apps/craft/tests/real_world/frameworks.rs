@@ -109,6 +109,49 @@ fn a_scaffolded_vite_project_installs_and_builds() {
 
 #[test]
 #[ignore = "needs registry.npmjs.org and GitHub; run with `make real-world`"]
+fn a_vite_app_builds_with_a_workspace_library() {
+    let world = World::new(&json!({
+        "name": "acme",
+        "private": true,
+        "workspaces": ["apps/*", "packages/*"],
+    }));
+    write_react_library(&world);
+    write_vite_app(&world);
+
+    world
+        .craft_in("apps/web")
+        .arg("install")
+        .assert()
+        .success()
+        .stderr(contains("wants peer").not());
+    for member in ["packages/ui", "apps/web"] {
+        world
+            .craft_in(member)
+            .args(["run", "build"])
+            .assert()
+            .success();
+    }
+
+    assert!(world.path().join("apps/web/dist/index.html").exists());
+    let bundle = world.node(
+        "const fs = require('fs'); const dir = 'apps/web/dist/assets/';
+         console.log(fs.readdirSync(dir).map((file) => fs.readFileSync(dir + file, 'utf8')).join(''));",
+    );
+    assert!(bundle.contains("pressed from the library"));
+    let react_copies = world.node(
+        "const resolve = (dir) => require.resolve('react', { paths: [dir] });
+         console.log(new Set(['./apps/web', './packages/ui'].map(resolve)).size);",
+    );
+    assert_eq!(react_copies, "1\n");
+    assert_eq!(
+        world.lockfile()["importers"]["apps/web"]["dependencies"]["@acme/ui"],
+        json!({ "specifier": "workspace:^", "version": "workspace:packages/ui" })
+    );
+    world.craft().arg("ci").assert().success();
+}
+
+#[test]
+#[ignore = "needs registry.npmjs.org and GitHub; run with `make real-world`"]
 fn typescript_type_checks_through_its_bins() {
     let world = World::new(&json!({ "name": "typed" }));
     world
@@ -140,4 +183,84 @@ fn typescript_type_checks_through_its_bins() {
         .assert()
         .code(2)
         .stdout(contains("TS2322"));
+}
+
+fn write_react_library(world: &World) {
+    world.write(
+        "packages/ui/package.json",
+        &json!({
+            "name": "@acme/ui",
+            "version": "1.0.0",
+            "type": "module",
+            "main": "dist/index.js",
+            "types": "dist/index.d.ts",
+            "scripts": { "build": "tsc" },
+            "peerDependencies": { "react": "^19.0.0" },
+            "devDependencies": {
+                "@types/react": "19.1.0",
+                "react": "19.1.0",
+                "typescript": "5.6.3",
+            },
+        })
+        .to_string(),
+    );
+    world.write(
+        "packages/ui/tsconfig.json",
+        &json!({
+            "compilerOptions": {
+                "declaration": true,
+                "jsx": "react-jsx",
+                "module": "esnext",
+                "moduleResolution": "bundler",
+                "outDir": "dist",
+                "strict": true,
+                "target": "es2022",
+            },
+            "include": ["src"],
+        })
+        .to_string(),
+    );
+    world.write(
+        "packages/ui/src/index.tsx",
+        "import { useState } from 'react';
+export function Button() {
+  const [pressed, setPressed] = useState(false);
+  return <button onClick={() => setPressed(true)}>{pressed ? 'pressed from the library' : 'press'}</button>;
+}
+",
+    );
+}
+
+fn write_vite_app(world: &World) {
+    world.write(
+        "apps/web/package.json",
+        &json!({
+            "name": "web",
+            "private": true,
+            "type": "module",
+            "scripts": { "build": "vite build" },
+            "dependencies": {
+                "@acme/ui": "workspace:^",
+                "react": "19.1.0",
+                "react-dom": "19.1.0",
+            },
+            "devDependencies": { "@vitejs/plugin-react": "4.5.2", "vite": "6.3.5" },
+        })
+        .to_string(),
+    );
+    world.write(
+        "apps/web/vite.config.js",
+        "import react from '@vitejs/plugin-react';\nexport default { plugins: [react()] };\n",
+    );
+    world.write(
+        "apps/web/index.html",
+        "<div id=\"root\"></div><script type=\"module\" src=\"/src/main.jsx\"></script>\n",
+    );
+    world.write(
+        "apps/web/src/main.jsx",
+        "import { createRoot } from 'react-dom/client';
+import { Button } from '@acme/ui';
+createRoot(document.getElementById('root')).render(<Button />);
+",
+    );
 }

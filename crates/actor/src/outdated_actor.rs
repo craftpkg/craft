@@ -1,9 +1,11 @@
 use contract::{Actor, Context, LockfileError, Result};
-use lockfile::Lockfile;
-use package::{DependencySpec, InstallPackage, PackageJson};
+use lockfile::{Importer, Lockfile};
+use package::{DependencySpec, InstallPackage};
 use resolver::Resolver;
 
+use crate::active_workspace::ActiveWorkspace;
 use crate::install_actor::manifest_packages;
+use crate::lock_state::locked_importer;
 
 /// Lists direct registry dependencies whose locked version is behind what their specifier
 /// allows (wanted) or the `latest` tag.
@@ -25,14 +27,16 @@ impl Actor<()> for OutdatedActor {
     }
 
     async fn run(&self) -> Result<()> {
-        let package_json = PackageJson::from_file(&self.context.package_json_path()).await?;
-        let lockfile = Lockfile::load(&self.context.cwd)
+        let active = ActiveWorkspace::discover(&self.context)?;
+        active.warn_about_ignored_npmrc(&self.context);
+        let lockfile = Lockfile::load(&self.context.root)
             .await?
             .ok_or(LockfileError::Missing)?;
+        let importer = locked_importer(&lockfile, &active.target)?;
         let resolver = Resolver::new(&self.context);
 
         let mut rows = Vec::new();
-        for package in manifest_packages(&package_json) {
+        for package in manifest_packages(active.target_manifest()?) {
             let Some(spec) = package.version.clone() else {
                 continue;
             };
@@ -41,7 +45,7 @@ impl Actor<()> for OutdatedActor {
             if !is_registry_dependency {
                 continue;
             }
-            let Some(current) = locked_version(&lockfile, &package) else {
+            let Some(current) = locked_version(&lockfile, importer, &package) else {
                 continue;
             };
 
@@ -91,12 +95,17 @@ pub(crate) fn with_requirement(spec: &str, requirement: &str) -> String {
     }
 }
 
-fn locked_version(lockfile: &Lockfile, package: &InstallPackage) -> Option<String> {
-    let root = lockfile.root()?;
+/// `None` for what isn't locked and for a link to another package of the workspace.
+fn locked_version(
+    lockfile: &Lockfile,
+    importer: Option<&Importer>,
+    package: &InstallPackage,
+) -> Option<String> {
+    let importer = importer?;
     let section = match package.section() {
-        package::DependencySection::DevDependencies => &root.dev_dependencies,
-        package::DependencySection::OptionalDependencies => &root.optional_dependencies,
-        _ => &root.dependencies,
+        package::DependencySection::DevDependencies => &importer.dev_dependencies,
+        package::DependencySection::OptionalDependencies => &importer.optional_dependencies,
+        _ => &importer.dependencies,
     };
     let key = &section.get(&package.name)?.version;
     Some(lockfile.packages.get(key)?.version.clone())

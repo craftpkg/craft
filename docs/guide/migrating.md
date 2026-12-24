@@ -37,9 +37,11 @@ The first install resolves from `package.json` and writes `craft.lock`. craft do
 
 **`.npmrc` keeps working** for registries, auth, proxies and certificates. See [Configuration](./configuration).
 
+**Workspaces work** from the `workspaces` field in `package.json`. From pnpm, move the `packages:` list of `pnpm-workspace.yaml` into that field. pnpm links a member only for `workspace:` specifiers by default; craft, like npm, also links it when a plain range fits its version. See [Workspaces](./workspaces).
+
 ## Not supported yet
 
-- **Workspaces** (`workspaces` in `package.json`, `pnpm-workspace.yaml`, `workspace:` specifiers). A monorepo can't use craft yet.
+- **`pnpm-workspace.yaml`**, and running a script across packages (`--filter`, `pnpm -r`).
 - **`overrides` / `resolutions` / `pnpm.overrides`** are ignored.
 - **Importing an existing lockfile.**
 - **Global installs** (`npm install -g`). Use [`craft dlx`](/reference/dlx) to run tools.

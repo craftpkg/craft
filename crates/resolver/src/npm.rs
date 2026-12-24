@@ -112,12 +112,16 @@ impl NpmResolver {
 
         let version = select_version(&packument, requirement)
             .ok_or_else(|| anyhow::anyhow!("no version of {name} matches {requirement}"))?;
+        validate_version(name, &version)?;
 
         let pkg_json = packument
             .manifest(&version)
             .await
             .map_err(|error| error.context(format!("could not read {name}@{version}")))?;
         let pkg_json = self.with_libc(name, &version, pkg_json).await;
+
+        let resolved_version = pkg_json.version.clone().unwrap_or_else(|| version.clone());
+        validate_version(name, &resolved_version)?;
 
         let dist = pkg_json
             .dist
@@ -126,7 +130,7 @@ impl NpmResolver {
 
         let resolved = ResolvedArtifact {
             name: pkg_json.name.clone().unwrap_or_else(|| name.to_string()),
-            version: pkg_json.version.clone().unwrap_or_else(|| version.clone()),
+            version: resolved_version,
             source: ArtifactSource::Registry {
                 tarball_url: dist.tarball.clone(),
             },
@@ -201,6 +205,13 @@ fn registry_error(name: &str, registry: &str, error: anyhow::Error) -> anyhow::E
         .into(),
         _ => error.context(format!("failed to fetch {name} from {registry}")),
     }
+}
+
+/// Versions become file names and URLs, so one that isn't semver could lead anywhere.
+fn validate_version(name: &str, version: &str) -> Result<()> {
+    Version::parse(version).map(|_| ()).map_err(|_| {
+        anyhow::anyhow!("the registry lists {name} with an invalid version: \"{version}\"")
+    })
 }
 
 /// Picks the published version npm would install: the version a tag points at, or for a
@@ -283,6 +294,25 @@ mod tests {
         let npm_package = packument("2.1.3", &["2.0.0", "2.1.3"]);
         assert_eq!(select(&npm_package, "2.0.0"), Some("2.0.0".to_string()));
         assert_eq!(select(&npm_package, "9.9.9"), None);
+    }
+
+    #[test]
+    fn test_only_semver_versions_are_valid() {
+        for version in ["1.0.0", "1.0.0-rc.1", "1.0.0+build.5", "0.0.0-a-b.1+c-d"] {
+            assert!(validate_version("x", version).is_ok(), "{version}");
+        }
+        for version in [
+            "",
+            "latest",
+            "..",
+            "1.0.0/../../x",
+            "1.0.0-a/../x",
+            "1.0.0+a/../x",
+            "1.0.0\\..\\x",
+            "1.0.0:x",
+        ] {
+            assert!(validate_version("x", version).is_err(), "{version}");
+        }
     }
 
     #[test]

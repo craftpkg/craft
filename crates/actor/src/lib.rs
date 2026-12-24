@@ -1,3 +1,4 @@
+mod active_workspace;
 mod add_package_actor;
 mod clean_cache_actor;
 mod dlx_actor;
@@ -6,7 +7,9 @@ mod inspect_actor;
 mod install_actor;
 mod lock_state;
 mod outdated_actor;
+mod removal;
 mod remove_package_actor;
+mod removed_peers;
 mod run_script_actor;
 mod scripts;
 mod summary;

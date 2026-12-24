@@ -16,7 +16,8 @@ pub struct Process {
     command: OsString,
     args: Vec<OsString>,
     cwd: Option<PathBuf>,
-    envs: Vec<(OsString, OsString)>,
+    /// `None` keeps an inherited variable from the child.
+    envs: Vec<(OsString, Option<OsString>)>,
     /// A script for `cmd /s /c`, which must reach cmd exactly as written: the standard
     /// argument quoting escapes `"` as `\"`, which cmd does not understand.
     #[cfg(windows)]
@@ -68,8 +69,15 @@ impl Process {
     }
 
     pub fn env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
-        self.envs
-            .push((key.as_ref().to_os_string(), value.as_ref().to_os_string()));
+        self.envs.push((
+            key.as_ref().to_os_string(),
+            Some(value.as_ref().to_os_string()),
+        ));
+        self
+    }
+
+    pub fn env_remove(mut self, key: impl AsRef<OsStr>) -> Self {
+        self.envs.push((key.as_ref().to_os_string(), None));
         self
     }
 
@@ -126,7 +134,10 @@ impl Process {
             command.current_dir(cwd);
         }
         for (key, value) in &self.envs {
-            command.env(key, value);
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
         }
         command
     }

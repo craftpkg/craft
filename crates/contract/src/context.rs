@@ -9,9 +9,33 @@ use crate::{ContextError, Result};
 use crate::{HostPlatform, RegistryConfig};
 use progress::Reporter;
 
+/// Where a command runs: the directory craft was started in, the package it acts on, and the
+/// workspace that package belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    pub invocation_dir: PathBuf,
+    /// The nearest directory with a `package.json`, else the invocation directory.
+    pub project: PathBuf,
+    /// The workspace root whose `workspaces` globs include the project, else the project.
+    pub root: PathBuf,
+}
+
+impl Location {
+    /// A project outside any workspace, started from its own directory.
+    pub fn standalone(dir: PathBuf) -> Self {
+        Self {
+            invocation_dir: dir.clone(),
+            project: dir.clone(),
+            root: dir,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Context {
-    pub cwd: PathBuf,
+    pub invocation_dir: PathBuf,
+    pub project: PathBuf,
+    pub root: PathBuf,
     pub craft_home: PathBuf,
     pub registry: RegistryConfig,
     pub debug: bool,
@@ -24,9 +48,15 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn new(cwd: PathBuf, craft_home: PathBuf, debug: bool) -> Self {
+    pub fn new(project: PathBuf, craft_home: PathBuf, debug: bool) -> Self {
+        Self::at(Location::standalone(project), craft_home, debug)
+    }
+
+    fn at(location: Location, craft_home: PathBuf, debug: bool) -> Self {
         Self {
-            cwd,
+            invocation_dir: location.invocation_dir,
+            project: location.project,
+            root: location.root,
             craft_home,
             registry: RegistryConfig::default(),
             debug,
@@ -39,11 +69,11 @@ impl Context {
     /// `craft_home` comes from `CRAFT_HOME`, falling back to `~/.craft`. Registry settings come
     /// from `.npmrc` files and `npm_config_*` variables, with `CRAFT_REGISTRY` overriding the
     /// default registry.
-    pub fn from_env(debug: bool) -> Result<Self> {
-        let cwd = std::env::current_dir()?;
+    pub fn from_env(location: Location, debug: bool) -> Result<Self> {
         let user_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
         let env: HashMap<String, String> = std::env::vars().collect();
-        let registry = RegistryConfig::load(&cwd, user_home.as_deref().map(Path::new), &env);
+        let registry =
+            RegistryConfig::load(&location.root, user_home.as_deref().map(Path::new), &env);
         let craft_home = resolve_craft_home(std::env::var_os(CRAFT_HOME), user_home)?;
         let platform = HostPlatform::detect().with_overrides(
             std::env::var(CRAFT_OS).ok(),
@@ -54,12 +84,29 @@ impl Context {
             ci: is_ci(std::env::var("CI").ok().as_deref()),
             platform,
             registry,
-            ..Self::new(cwd, craft_home, debug)
+            ..Self::at(location, craft_home, debug)
         };
 
         match std::env::var(CRAFT_REGISTRY) {
             Ok(registry) if !registry.is_empty() => Ok(context.with_registry(&registry)),
             _ => Ok(context),
+        }
+    }
+
+    /// The same settings for a standalone project in `dir`, as `craft dlx` installs one.
+    pub fn standalone_at(self, dir: PathBuf) -> Self {
+        Self {
+            project: dir.clone(),
+            root: dir,
+            ..self
+        }
+    }
+
+    /// The same settings acting on the workspace root, wherever in the workspace craft was started.
+    pub fn targeting_root(self) -> Self {
+        Self {
+            project: self.root.clone(),
+            ..self
         }
     }
 
@@ -83,12 +130,17 @@ impl Context {
         self.craft_home.join("packages")
     }
 
-    pub fn node_modules_dir(&self) -> PathBuf {
-        self.cwd.join("node_modules")
+    pub fn project_node_modules(&self) -> PathBuf {
+        self.project.join("node_modules")
     }
 
-    pub fn package_json_path(&self) -> PathBuf {
-        self.cwd.join("package.json")
+    /// Where the virtual store lives, shared by every package of a workspace.
+    pub fn root_node_modules(&self) -> PathBuf {
+        self.root.join("node_modules")
+    }
+
+    pub fn project_package_json(&self) -> PathBuf {
+        self.project.join("package.json")
     }
 }
 
@@ -177,16 +229,70 @@ mod tests {
             PathBuf::from("/home/me/.craft/store/v1")
         );
         assert_eq!(
-            context.node_modules_dir(),
+            context.project_node_modules(),
             PathBuf::from("/work/app/node_modules")
         );
         assert_eq!(
-            context.package_json_path(),
+            context.project_package_json(),
             PathBuf::from("/work/app/package.json")
         );
         assert_eq!(
             context.legacy_cache_dir(),
             PathBuf::from("/home/me/.craft/packages")
         );
+    }
+
+    #[test]
+    fn test_root_node_modules_belong_to_the_workspace_root() {
+        let location = Location {
+            invocation_dir: "/work/repo/apps/web".into(),
+            project: "/work/repo/apps/web".into(),
+            root: "/work/repo".into(),
+        };
+        let context = Context::at(location, "/home/me/.craft".into(), false);
+
+        assert_eq!(
+            context.root_node_modules(),
+            PathBuf::from("/work/repo/node_modules")
+        );
+        assert_eq!(
+            context.project_node_modules(),
+            PathBuf::from("/work/repo/apps/web/node_modules")
+        );
+    }
+
+    #[test]
+    fn test_targeting_root_changes_only_the_project() {
+        let location = Location {
+            invocation_dir: "/work/repo/apps/web/src".into(),
+            project: "/work/repo/apps/web".into(),
+            root: "/work/repo".into(),
+        };
+        let context = Context::at(location, "/home/me/.craft".into(), false).targeting_root();
+
+        assert_eq!(context.project, PathBuf::from("/work/repo"));
+        assert_eq!(context.root, PathBuf::from("/work/repo"));
+        assert_eq!(
+            context.invocation_dir,
+            PathBuf::from("/work/repo/apps/web/src")
+        );
+    }
+
+    #[test]
+    fn test_standalone_at_keeps_the_invocation_dir() {
+        let location = Location {
+            invocation_dir: "/work/repo/apps/web/src".into(),
+            project: "/work/repo/apps/web".into(),
+            root: "/work/repo".into(),
+        };
+        let context = Context::at(location, "/home/me/.craft".into(), false)
+            .standalone_at("/home/me/.craft/dlx/abc".into());
+
+        assert_eq!(
+            context.invocation_dir,
+            PathBuf::from("/work/repo/apps/web/src")
+        );
+        assert_eq!(context.project, PathBuf::from("/home/me/.craft/dlx/abc"));
+        assert_eq!(context.root, PathBuf::from("/home/me/.craft/dlx/abc"));
     }
 }

@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use contract::{Actor, Context, LockfileError, Pipeline, Result};
@@ -6,9 +7,9 @@ use lockfile::Lockfile;
 use package::{InstallPackage, PackageJson};
 use pipeline::{InstallPipe, LinkerPipe};
 
+use crate::active_workspace::ActiveWorkspace;
 use crate::lock_state::{
     InstallMode, is_up_to_date, lock_differences, mark_installed, save_lockfile,
-    with_lock_preference,
 };
 use crate::scripts::{run_install_scripts, script_policy};
 use crate::summary::{report_changes, report_installed};
@@ -20,13 +21,13 @@ pub struct InstallActor {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct InstallOptions {
-    /// Install exactly what craft.lock records, failing if it is missing or out of date.
+    /// Install from craft.lock without changing it, failing if it is missing or out of date.
     pub frozen_lockfile: bool,
     /// Start from an empty `node_modules`, as `craft ci` does.
     pub clean: bool,
     /// Run no lifecycle scripts at all, the project's own included.
     pub ignore_scripts: bool,
-    /// Leave `devDependencies` out, keeping craft.lock as it is.
+    /// Leave `devDependencies` out, except a member's own peers, keeping craft.lock as it is.
     pub production: bool,
 }
 
@@ -35,52 +36,67 @@ impl Actor<InstallOptions> for InstallActor {
         Self { context, options }
     }
 
+    /// Installs every package of the workspace, wherever in it craft was started.
     async fn run(&self) -> Result<()> {
         let started = Instant::now();
-        if self.options.clean {
-            fsutil::remove_entry(&self.context.node_modules_dir()).await?;
-        }
-        let package_json = PackageJson::from_file(&self.context.package_json_path()).await?;
-        let lockfile = Lockfile::load(&self.context.cwd).await?;
-        let policy = script_policy(&package_json, self.options.ignore_scripts);
+        let active = ActiveWorkspace::load(&self.context)?;
+        active.warn_about_ignored_npmrc(&self.context);
+        active.warn_about_ignored_trust(&self.context);
+        let workspace = &active.workspace;
+        let root_manifest = active.root_manifest()?;
+        let lockfile = Lockfile::load(&self.context.root).await?;
+        let policy = script_policy(root_manifest, self.options.ignore_scripts);
+        let kept_dev = if self.options.production {
+            active.kept_dev_dependencies()
+        } else {
+            Vec::new()
+        };
         let mode = InstallMode {
+            workspace,
             policy: &policy,
             production: self.options.production,
+            kept_dev,
         };
         let is_frozen = self.options.frozen_lockfile || self.context.ci;
+        let differences = lockfile
+            .as_ref()
+            .map(|lockfile| lock_differences(lockfile, workspace))
+            .transpose()?;
+        let matching_lockfile = lockfile
+            .as_ref()
+            .filter(|_| differences.as_ref().is_some_and(Vec::is_empty));
         if is_frozen {
-            ensure_lockfile_matches(lockfile.as_ref(), &package_json)?;
+            ensure_lockfile_matches(differences)?;
         }
-        if is_up_to_date(&self.context, lockfile.as_ref(), &package_json, &mode).await {
+        if self.options.clean {
+            remove_node_modules(&active.node_modules_dirs()).await?;
+        }
+        if let Some(lockfile) = matching_lockfile
+            && is_up_to_date(&self.context, lockfile, &mode).await
+        {
             self.context.reporter.line("Already up to date");
             return Ok(());
         }
 
-        let packages: Vec<InstallPackage> = manifest_packages(&package_json)
-            .into_iter()
-            .filter(|package| self.is_installed_in_this_mode(package))
-            .map(|package| with_lock_preference(lockfile.as_ref(), package))
-            .collect();
-        debug::trace!("Installing packages from package.json: {packages:?}");
-
-        let mut pipe = InstallPipe::new(&self.context, packages).with_lockfile(lockfile.as_ref());
+        let importers = active.requests(lockfile.as_ref(), self.options.production);
+        let mut pipe = InstallPipe::new(&self.context, workspace, importers)
+            .with_lockfile(lockfile.as_ref(), &BTreeSet::new());
         if is_frozen {
             pipe = pipe.frozen();
         }
         let graph = pipe.into_graph().await?;
         LinkerPipe::new(&self.context, graph.clone()).run().await?;
-        run_install_scripts(&self.context, graph.clone(), &package_json, &policy, true).await?;
+        run_install_scripts(&self.context, graph.clone(), &active, &policy, true).await?;
 
         let keeps_lockfile = is_frozen || self.options.production;
         let installed_lockfile = match lockfile.as_ref().filter(|_| keeps_lockfile) {
             Some(lockfile) => {
-                mark_installed(&self.context, lockfile, &mode).await?;
+                if matching_lockfile.is_some() {
+                    mark_installed(&self.context, lockfile, &mode).await?;
+                }
                 lockfile.clone()
             }
-            None => {
-                let specifiers = manifest_specifiers(&package_json);
-                save_lockfile(&self.context, &graph, &specifiers, &mode).await?
-            }
+            None => save_lockfile(&self.context, &graph, &active.specifiers(), &mode).await?,
         };
         report_changes(&self.context, lockfile.as_ref(), &installed_lockfile);
         report_installed(&self.context, &graph, started);
@@ -88,31 +104,25 @@ impl Actor<InstallOptions> for InstallActor {
     }
 }
 
-impl InstallActor {
-    /// A production install leaves `devDependencies` out.
-    fn is_installed_in_this_mode(&self, package: &InstallPackage) -> bool {
-        let is_omitted = self.options.production && package.is_dev;
-        !is_omitted
-    }
-}
-
-/// A frozen install needs a lockfile that already records every dependency as package.json
-/// declares it.
-fn ensure_lockfile_matches(lockfile: Option<&Lockfile>, package_json: &PackageJson) -> Result<()> {
-    let lockfile = lockfile.ok_or(LockfileError::Missing)?;
-    let differences = lock_differences(lockfile, package_json);
+/// A frozen install needs a lockfile that already records every dependency as each package.json
+/// declares it. `differences` is `None` without a lockfile.
+fn ensure_lockfile_matches(differences: Option<Vec<String>>) -> Result<()> {
+    let differences = differences.ok_or(LockfileError::Missing)?;
     if differences.is_empty() {
         return Ok(());
     }
     Err(LockfileError::OutOfDate { differences }.into())
 }
 
-/// Each declared dependency's spec as package.json lists it.
-pub(crate) fn manifest_specifiers(package_json: &PackageJson) -> HashMap<String, String> {
-    manifest_packages(package_json)
-        .into_iter()
-        .filter_map(|package| Some((package.name, package.version?)))
-        .collect()
+/// Removes the `node_modules` of every package, or none when one of them can't be removed safely.
+async fn remove_node_modules(folders: &[PathBuf]) -> Result<()> {
+    for folder in folders {
+        fsutil::check_removable(folder)?;
+    }
+    for folder in folders {
+        fsutil::remove_entry(folder).await?;
+    }
+    Ok(())
 }
 
 /// Every dependency, dev dependency and optional dependency the manifest declares, sorted by

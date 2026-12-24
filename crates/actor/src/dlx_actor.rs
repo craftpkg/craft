@@ -1,12 +1,16 @@
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use contract::{Actor, Context, Result, ScriptError};
-use package::{DependencySpec, InstallPackage, PackageBin, PackageJson, VersionRequirement};
+use lockfile::{Lockfile, ROOT_IMPORTER};
+use package::{DependencySpec, InstallPackage, PackageJson, VersionRequirement};
+use pipeline::package_bins;
 use process::{Process, ScriptPackage, script_path};
 use progress::{OutputMode, Reporter};
 use resolver::short_hash;
 use serde_json::json;
 
+use crate::scripts::ensure_executable;
 use crate::{InstallActor, InstallOptions};
 
 #[derive(Debug)]
@@ -43,9 +47,8 @@ impl Actor<DlxPayload> for DlxActor {
         let dir = self.prepare_dir(literal, &package.name, &spec).await?;
 
         let install_context = Context {
-            cwd: dir.clone(),
             reporter: Reporter::new(OutputMode::Silent),
-            ..self.context.clone()
+            ..self.context.clone().standalone_at(dir.clone())
         };
         InstallActor::with(install_context, InstallOptions::default())
             .run()
@@ -59,6 +62,7 @@ impl Actor<DlxPayload> for DlxActor {
         if !bin.is_file() {
             return Err(ScriptError::BinNotFound { name: bin_name }.into());
         }
+        ensure_executable(&bin_name, &bin).await?;
         self.run_bin(&bin, &bin_name, &dir).await
     }
 }
@@ -102,14 +106,18 @@ impl DlxActor {
             manifest_path: &manifest_path,
         };
         let dlx_bins = dir.join("node_modules").join(".bin");
-        let inherited = script_path(&self.context.cwd)?;
+        let inherited = script_path(&self.context.invocation_dir)?;
         let path = std::env::join_paths(
             std::iter::once(dlx_bins).chain(std::env::split_paths(&inherited)),
         )?;
 
         let code = Process::new(bin)
             .args(&self.payload.args)
-            .script_env(&self.context.cwd, &self.context.cwd, &package)?
+            .script_env(
+                &self.context.invocation_dir,
+                &self.context.invocation_dir,
+                &package,
+            )?
             .env("PATH", path)
             .run()
             .await?;
@@ -126,18 +134,13 @@ impl DlxActor {
 
 /// The bin `craft dlx <pkg>` runs: the package's only bin, or the one named after it.
 async fn default_bin(dir: &Path, name: &str) -> Result<String> {
-    let manifest_path = dir.join("node_modules").join(name).join("package.json");
-    let manifest = PackageJson::from_file(&manifest_path).await?;
+    let package_dir = dir.join("node_modules").join(name);
+    let manifest = PackageJson::from_file(&package_dir.join("package.json")).await?;
     let unscoped = name.rsplit('/').next().unwrap_or(name).to_string();
-    let available: Vec<String> = match &manifest.bin {
-        Some(PackageBin::String(_)) => vec![unscoped.clone()],
-        Some(PackageBin::Map(bins)) => {
-            let mut names: Vec<String> = bins.keys().cloned().collect();
-            names.sort();
-            names
-        }
-        None => Vec::new(),
-    };
+    let linked_name = locked_name(dir, name).await?;
+    let available: Vec<String> = package_bins(&linked_name, &manifest, &package_dir)
+        .into_keys()
+        .collect();
 
     match available.as_slice() {
         [only] => Ok(only.clone()),
@@ -149,4 +152,19 @@ async fn default_bin(dir: &Path, name: &str) -> Result<String> {
         }
         .into()),
     }
+}
+
+/// The name the installed package was resolved under, which the linker names a string `bin` after.
+/// The package.json in its tarball may have another one.
+async fn locked_name(dir: &Path, dependency: &str) -> Result<String> {
+    let lockfile = Lockfile::load(dir).await?;
+    lockfile
+        .as_ref()
+        .and_then(|lockfile| {
+            let importer = lockfile.importer(ROOT_IMPORTER)?;
+            let locked = importer.dependencies.get(dependency)?;
+            lockfile.packages.get(&locked.version)
+        })
+        .map(|package| package.name.clone())
+        .with_context(|| format!("{dependency} is missing from craft.lock"))
 }

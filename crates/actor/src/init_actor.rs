@@ -10,16 +10,17 @@ impl Actor<()> for InitActor {
         Self { context }
     }
 
-    /// Writes a minimal package.json named after the directory, never overwriting one.
+    /// Writes a minimal package.json named after the directory it runs in, never overwriting
+    /// one, even inside another project.
     async fn run(&self) -> Result<()> {
-        let path = self.context.package_json_path();
+        let path = self.context.invocation_dir.join("package.json");
         if path.exists() {
             return Err(PackageError::AlreadyExists.into());
         }
 
         let directory_name = self
             .context
-            .cwd
+            .invocation_dir
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();

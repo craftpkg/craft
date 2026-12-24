@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path};
 use tokio::fs;
 
+use crate::package_name::validate_dependency;
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PackageJson {
@@ -85,6 +87,17 @@ impl PackageJson {
         .collect()
     }
 
+    /// The globs of a `workspaces` field, making this a workspace root; `None` without one.
+    pub fn workspace_patterns(&self) -> Option<Vec<String>> {
+        crate::workspace::patterns_from_field(self.other.get("workspaces")?)
+    }
+
+    /// Whether the `workspaces` field lists its patterns as something other than an array.
+    pub fn has_malformed_workspaces(&self) -> bool {
+        let field = self.other.get("workspaces");
+        field.is_some_and(crate::workspace::is_malformed_field)
+    }
+
     /// `optionalDependencies`, read loosely like peers. npm installs these in place of a
     /// `dependencies` entry of the same name.
     pub fn optional_dependencies(&self) -> Vec<(String, String)> {
@@ -132,6 +145,21 @@ impl PackageJson {
             .collect();
         specs.sort_by(|a, b| a.name.cmp(&b.name));
         specs
+    }
+
+    /// Checks the name of everything installed for this package: its dependencies, optional ones
+    /// and peers.
+    pub fn validate_dependency_names(&self, listed_by: &str) -> Result<()> {
+        for (name, spec) in self.dependencies.iter().flatten() {
+            validate_dependency(name, Some(spec), listed_by)?;
+        }
+        for (name, spec) in self.optional_dependencies() {
+            validate_dependency(&name, Some(&spec), listed_by)?;
+        }
+        for peer in self.peer_dependencies() {
+            validate_dependency(&peer.name, Some(&peer.range), listed_by)?;
+        }
+        Ok(())
     }
 
     pub async fn from_file(package_json_path: &Path) -> Result<Self> {

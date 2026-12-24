@@ -1,11 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 use anyhow::Context as _;
 use contract::{Context, Pipeline, Result, ScriptError};
 use futures::stream::{self, StreamExt};
+use package::{PackageJson, ProjectGraph, ROOT_DIR, Workspace, WorkspacePackage};
 use process::{Process, ScriptPackage};
 use resolver::{ArtifactSource, DependencyKind, NodeId, ResolutionGraph, ResolvedNode};
 
+use super::bin_modes::OwnFiles;
+use super::bins::package_bins;
 use super::virtual_store::VirtualStore;
 
 const SCRIPT_CONCURRENCY: usize = 8;
@@ -54,7 +58,7 @@ pub struct LifecyclePipe {
 impl LifecyclePipe {
     pub fn new(context: &Context, graph: ResolutionGraph, policy: ScriptPolicy) -> Self {
         Self {
-            store: VirtualStore::new(&context.node_modules_dir()),
+            store: VirtualStore::new(&context.root_node_modules()),
             context: context.clone(),
             graph,
             policy,
@@ -105,26 +109,14 @@ impl LifecyclePipe {
             version: Some(&node.artifact.version),
             manifest_path: &manifest_path,
         };
-        for (event, script) in scripts {
-            debug::info!("Running {event} of {node_id}: {script}");
-            let (code, output) = Process::shell(script)
-                .lifecycle(event, script)
-                .script_env(&package_dir, &self.context.cwd, &package)?
-                .run_captured()
-                .await?;
-            if self.context.debug {
-                eprint!("{output}");
-            }
-            if code != 0 {
-                return Err(ScriptError::InstallFailed {
-                    package: node_id.to_string(),
-                    event: event.to_string(),
-                    code,
-                    output,
-                }
-                .into());
-            }
-        }
+        run_captured(
+            &self.context,
+            node_id.as_str(),
+            &package_dir,
+            &package,
+            scripts,
+        )
+        .await?;
 
         fsutil::write_if_changed(&self.store.built_marker(node_id, &node.artifact), b"").await?;
         self.context
@@ -198,15 +190,20 @@ impl Pipeline<LifecycleReport> for LifecyclePipe {
 
 /// The package.json shipped inside the installed package: registry metadata may leave
 /// `scripts` out, the package itself never does.
-fn installed_manifest(package_dir: &std::path::Path) -> Option<package::PackageJson> {
+fn installed_manifest(package_dir: &Path) -> Option<PackageJson> {
     let content = std::fs::read_to_string(package_dir.join("package.json")).ok()?;
     serde_json::from_str(&content).ok()
 }
 
-/// Nodes reachable from the roots without passing through an optional dependency.
+/// Nodes reachable from the importers without passing through an optional dependency below them.
 fn required_nodes(graph: &ResolutionGraph) -> HashSet<NodeId> {
     let mut required = HashSet::new();
-    let mut pending: Vec<&NodeId> = graph.roots.iter().map(|root| &root.target).collect();
+    let mut pending: Vec<&NodeId> = graph
+        .importers
+        .values()
+        .flat_map(|importer| &importer.dependencies)
+        .filter_map(|edge| edge.target.package())
+        .collect();
     while let Some(id) = pending.pop() {
         if !required.insert(id.clone()) {
             continue;
@@ -218,7 +215,7 @@ fn required_nodes(graph: &ResolutionGraph) -> HashSet<NodeId> {
             node.dependencies
                 .iter()
                 .filter(|edge| edge.kind != DependencyKind::Optional)
-                .map(|edge| &edge.target),
+                .filter_map(|edge| edge.target.package()),
         );
     }
     required
@@ -249,7 +246,8 @@ fn depth_of<'g>(
     let depth = graph.nodes.get(id).map_or(0, |node| {
         node.dependencies
             .iter()
-            .map(|edge| depth_of(graph, &edge.target, depths, visiting) + 1)
+            .filter_map(|edge| edge.target.package())
+            .map(|target| depth_of(graph, target, depths, visiting) + 1)
             .max()
             .unwrap_or(0)
     });
@@ -258,34 +256,149 @@ fn depth_of<'g>(
     depth
 }
 
-/// Runs the project's own install lifecycle (`preinstall`, `install`, `postinstall`,
-/// `prepare`) with its output shown, as npm does after installing dependencies.
-pub async fn run_project_scripts(context: &Context, manifest: &package::PackageJson) -> Result<()> {
-    let Some(scripts) = &manifest.scripts else {
+/// Runs `scripts` one after the other in `dir`, showing their output only when one fails or craft
+/// is debugging. `label` names the package in the error.
+async fn run_captured(
+    context: &Context,
+    label: &str,
+    dir: &Path,
+    package: &ScriptPackage<'_>,
+    scripts: &[(String, String)],
+) -> Result<()> {
+    for (event, script) in scripts {
+        debug::info!("Running {event} of {label}: {script}");
+        let (code, output) = Process::shell(script)
+            .lifecycle(event, script)
+            .script_env(dir, &context.invocation_dir, package)?
+            .run_captured()
+            .await?;
+        if context.debug {
+            eprint!("{output}");
+        }
+        if code != 0 {
+            return Err(ScriptError::InstallFailed {
+                package: label.to_string(),
+                event: event.clone(),
+                code,
+                output,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Runs the install lifecycle of every workspace package but the root, dependencies before their
+/// dependents. When one fails, the others of its level still finish. The root's scripts run last
+/// whatever depends on it, so a cycle through it doesn't put its members on one level.
+pub async fn run_member_scripts(context: &Context, workspace: &Workspace) -> Result<()> {
+    let has_scripts = workspace
+        .members()
+        .any(|member| !project_scripts(&member.manifest).is_empty());
+    if !has_scripts {
         return Ok(());
+    }
+
+    context
+        .reporter
+        .status("Running scripts of workspace packages");
+    let graph = ProjectGraph::new(workspace);
+    for level in graph.without(ROOT_DIR).levels() {
+        let level: Vec<&WorkspacePackage> = workspace
+            .members()
+            .filter(|member| level.contains(&member.dir))
+            .collect();
+        let runs: Vec<_> = level
+            .iter()
+            .map(|member| async move {
+                let result = run_scripts_of(context, workspace, member).await;
+                (member.dir.as_str(), result)
+            })
+            .collect();
+        let results: BTreeMap<&str, Result<()>> = stream::iter(runs)
+            .buffer_unordered(SCRIPT_CONCURRENCY)
+            .collect()
+            .await;
+        results.into_values().collect::<Result<()>>()?;
+
+        let mut dependents = BTreeSet::new();
+        for member in level {
+            let dependents_of_member = graph.dependents(&member.dir);
+            if dependents_of_member.is_empty() {
+                continue;
+            }
+            make_bins_executable(context, workspace, member).await;
+            dependents.extend(dependents_of_member);
+        }
+        for dir in dependents {
+            let bin_dir = workspace.root.join(dir).join("node_modules/.bin");
+            fsutil::refresh_bins(&bin_dir).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_scripts_of(
+    context: &Context,
+    workspace: &Workspace,
+    member: &WorkspacePackage,
+) -> Result<()> {
+    let dir = workspace.dir_of(member);
+    let manifest_path = dir.join("package.json");
+    let package = ScriptPackage {
+        name: member.manifest.name.as_deref(),
+        version: member.manifest.version.as_deref(),
+        manifest_path: &manifest_path,
     };
-    let manifest_path = context.package_json_path();
+    let scripts = project_scripts(&member.manifest);
+    run_captured(context, &member.dir, &dir, &package, &scripts).await
+}
+
+/// Linking made the bins that existed executable; a script may have built the others since.
+async fn make_bins_executable(context: &Context, workspace: &Workspace, member: &WorkspacePackage) {
+    let dir = workspace.dir_of(member);
+    let name = member.display_name();
+    let bins = package_bins(name, &member.manifest, &dir);
+    if bins.is_empty() {
+        return;
+    }
+    let own_files = OwnFiles::of_member(context, &dir).await;
+    for (bin_name, bin) in bins {
+        own_files
+            .make_executable(context, name, &bin_name, &dir.join(bin))
+            .await;
+    }
+}
+
+/// The scripts installing runs for a package of the user's own, in order.
+fn project_scripts(manifest: &PackageJson) -> Vec<(String, String)> {
+    ["preinstall", "install", "postinstall", "prepare"]
+        .into_iter()
+        .filter_map(|event| {
+            let script = manifest.scripts.as_ref()?.get(event)?;
+            Some((event.to_string(), script.clone()))
+        })
+        .collect()
+}
+
+/// Runs the install lifecycle (`preinstall`, `install`, `postinstall`, `prepare`) of the project,
+/// or of a workspace's root, with its output shown, as npm does after installing dependencies.
+pub async fn run_project_scripts(context: &Context, manifest: &PackageJson) -> Result<()> {
+    let manifest_path = context.root.join("package.json");
     let package = ScriptPackage {
         name: manifest.name.as_deref(),
         version: manifest.version.as_deref(),
         manifest_path: &manifest_path,
     };
 
-    for event in ["preinstall", "install", "postinstall", "prepare"] {
-        let Some(script) = scripts.get(event) else {
-            continue;
-        };
-        let code = Process::shell(script)
-            .lifecycle(event, script)
-            .script_env(&context.cwd, &context.cwd, &package)?
+    for (event, script) in project_scripts(manifest) {
+        let code = Process::shell(&script)
+            .lifecycle(&event, &script)
+            .script_env(&context.root, &context.invocation_dir, &package)?
             .run()
             .await?;
         if code != 0 {
-            return Err(ScriptError::Failed {
-                name: event.to_string(),
-                code,
-            }
-            .into());
+            return Err(ScriptError::Failed { name: event, code }.into());
         }
     }
     Ok(())
@@ -294,7 +407,8 @@ pub async fn run_project_scripts(context: &Context, manifest: &package::PackageJ
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resolver::{Edge, ResolvedArtifact};
+    use lockfile::ROOT_IMPORTER;
+    use resolver::{Edge, EdgeTarget, GraphImporter, ResolvedArtifact};
 
     fn node(dependencies: &[(&str, DependencyKind)]) -> ResolvedNode {
         ResolvedNode {
@@ -313,7 +427,7 @@ mod tests {
                 .map(|(target, kind)| Edge {
                     name: target.to_string(),
                     spec: None,
-                    target: NodeId::new(target, "1.0.0"),
+                    target: EdgeTarget::Package(NodeId::new(target, "1.0.0")),
                     kind: *kind,
                 })
                 .collect(),
@@ -323,13 +437,18 @@ mod tests {
 
     fn graph() -> ResolutionGraph {
         let id = |name: &str| NodeId::new(name, "1.0.0");
-        ResolutionGraph {
-            roots: vec![Edge {
+        let importer = GraphImporter {
+            dir: "/work/app".into(),
+            manifest: serde_json::from_str("{}").unwrap(),
+            dependencies: vec![Edge {
                 name: "app".to_string(),
                 spec: None,
-                target: id("app"),
+                target: EdgeTarget::Package(id("app")),
                 kind: DependencyKind::Production,
             }],
+        };
+        ResolutionGraph {
+            importers: BTreeMap::from([(ROOT_IMPORTER.to_string(), importer)]),
             nodes: BTreeMap::from([
                 (
                     id("app"),
@@ -365,6 +484,28 @@ mod tests {
         assert!(depth("app") > depth("native"));
         assert!(depth("app") > depth("fsevents"));
         assert_eq!(depth("fsevents"), 0);
+    }
+
+    #[test]
+    fn test_links_between_importers_are_not_nodes() {
+        let mut graph = graph();
+        let link = || Edge {
+            name: "ui".to_string(),
+            spec: None,
+            target: EdgeTarget::Importer("packages/ui".to_string()),
+            kind: DependencyKind::Peer,
+        };
+        let expected_depths = dependency_depths(&graph);
+        let expected_required = required_nodes(&graph);
+        for importer in graph.importers.values_mut() {
+            importer.dependencies.push(link());
+        }
+        for node in graph.nodes.values_mut() {
+            node.dependencies.push(link());
+        }
+
+        assert_eq!(dependency_depths(&graph), expected_depths);
+        assert_eq!(required_nodes(&graph), expected_required);
     }
 
     #[test]

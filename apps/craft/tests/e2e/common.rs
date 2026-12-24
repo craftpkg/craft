@@ -29,6 +29,17 @@ impl Project {
         Self::create(registry.url(), craft_home, package_json)
     }
 
+    /// A workspace root whose `package.json` is `root_json`, with a `package.json` for each
+    /// `(directory, manifest)` member.
+    pub fn workspace(registry: &MockRegistry, root_json: Value, members: &[(&str, Value)]) -> Self {
+        let project = Self::new(registry, root_json);
+        for (dir, manifest) in members {
+            let content = serde_json::to_string_pretty(manifest).expect("package.json serializes");
+            project.write_file(&format!("{dir}/package.json"), &content);
+        }
+        project
+    }
+
     /// Another project using the same craft home (and therefore the same global cache).
     pub fn sibling(&self, package_json: Value) -> Self {
         Self::create(
@@ -66,6 +77,13 @@ impl Project {
 
     pub fn craft(&self) -> Command {
         Command::from_std(self.craft_process())
+    }
+
+    /// [`Project::craft`] started in `dir`, relative to the project, which must exist.
+    pub fn craft_in(&self, dir: &str) -> Command {
+        let mut process = self.craft_process();
+        process.current_dir(self.path().join(dir));
+        Command::from_std(process)
     }
 
     /// The same invocation as [`Project::craft`], for spawning without waiting.
@@ -113,11 +131,16 @@ impl Project {
     /// `require(module)` from the project root under Node, returning the module's exports
     /// as JSON, or Node's error output if it can't be loaded.
     pub fn require(&self, module: &str) -> Result<Value, String> {
+        self.require_from(".", module)
+    }
+
+    /// [`Project::require`] from `dir`, relative to the project, as a workspace package sees it.
+    pub fn require_from(&self, dir: &str, module: &str) -> Result<Value, String> {
         let script = format!("JSON.stringify(require({}))", json!(module));
         let output = StdCommand::new("node")
             .arg("-p")
             .arg(script)
-            .current_dir(self.path())
+            .current_dir(self.path().join(dir))
             .env_remove("NODE_PATH")
             .output()
             .expect("node is required to run the e2e tests");

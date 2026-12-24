@@ -11,7 +11,7 @@ flowchart TB
   shell(["$ craft install"])
   subgraph entry ["Entry · apps/craft"]
     direction LR
-    cli["<b>CLI</b><br/>clap → Action"] --> ctx["<b>Context</b><br/>cwd · home · .npmrc · platform"]
+    cli["<b>CLI</b><br/>clap → Action"] --> ctx["<b>Context</b><br/>location · home · .npmrc · platform"]
   end
   manager["<b>Manager</b><br/>one Action → one actor"]
   subgraph actors ["Actors · one per command"]
@@ -38,7 +38,7 @@ flowchart TB
 | `craft tsc --noEmit` | `Run { script: "tsc", args: ["--noEmit"] }`, a script or else a bin |
 | `craft ci` | `Ci`, a frozen install into an empty `node_modules` |
 
-`main` then builds a `Context` once: the working directory, the craft home, the registry configuration read from `.npmrc`, whether this is CI, the host platform and the progress reporter. It is passed down explicitly. Nothing below `main` reads the current directory or the environment, which is also why every test can run its own isolated install.
+`main` then builds a `Context` once: the location, the craft home, the registry configuration read from `.npmrc`, whether this is CI, the host platform and the progress reporter. The location is three folders: where craft was started, the package it acts on, and the root of the [workspace](../guide/workspaces) that package belongs to. In a single project the last two are the same. `Context` is passed down explicitly. Nothing below `main` reads the current directory or the environment, which is also why every test can run its own isolated install.
 
 ### Manager and actors
 
@@ -73,7 +73,7 @@ pub trait Pipeline<T> {
 }
 ```
 
-`InstallPipe` produces a `ResolutionGraph`: every package instance (`name@version`, plus its peers) and the edges between them. The other pipes only consume that graph, so `install`, `add` and `update` share all of the machinery and differ only in what they feed it and what they keep afterwards.
+`InstallPipe` produces a `ResolutionGraph`: the importers, every package instance (`name@version`, plus its peers), and the edges between them. An importer is a package of the workspace with its own list of dependencies; all importers share one pool of package instances. A single project is a workspace with one importer, so there is no separate code path for it. The other pipes only consume that graph, so `install`, `add` and `update` share all of the machinery and differ only in what they feed it and what they keep afterwards.
 
 ## An install, end to end
 
@@ -84,7 +84,7 @@ sequenceDiagram
   participant Reg as Registry
   participant L as LinkerPipe
   participant P as LifecyclePipe
-  A->>A: compare manifest, lock, state
+  A->>A: compare manifests, lock, state
   opt all three agree
     A-->>A: Already up to date
   end
@@ -105,14 +105,15 @@ sequenceDiagram
   L->>L: bins, prune
   A->>P: graph
   P->>P: trusted scripts
+  A->>A: members' scripts, root last
   A->>A: save lockfile, state
 ```
 
-1. **The shortcut.** `InstallActor` compares `package.json`, `craft.lock` and `node_modules/.craft/state` (the lockfile craft last laid out, plus the script policy and whether dev dependencies were left out). When they agree there is nothing to do: two file reads and a string comparison.
-2. **Resolve and fetch.** `InstallPipe` walks the dependency tree. Each package's tarball is downloaded and extracted as soon as its version is chosen, while the rest of the tree is still resolving. There is no "resolve everything, then download everything" barrier.
-3. **Peers.** A pass over the finished graph resolves every package's peers and gives each distinct peer set its own instance (`react-redux@9.2.0_react@19.1.0`).
+1. **The shortcut.** `InstallActor` compares every member's `package.json`, `craft.lock` and `node_modules/.craft/state` (the lockfile craft last laid out, plus the script policy and whether dev dependencies were left out). When they agree there is nothing to do: a few file reads and a comparison.
+2. **Resolve and fetch.** `InstallPipe` walks the dependency tree of every importer at once. A dependency that another member satisfies becomes a link to that member and goes no further. Each package's tarball is downloaded and extracted as soon as its version is chosen, while the rest of the tree is still resolving. There is no "resolve everything, then download everything" barrier.
+3. **Peers.** A pass over the finished graph resolves every package's peers and gives each distinct peer set its own instance (`react-redux@9.2.0_react@19.1.0`). Peers are looked up from the importer that leads to the package, so members with different versions of React get different instances.
 4. **Link.** `LinkerPipe` imports each store entry into the virtual store and makes the symlinks, both at once.
-5. **Scripts.** `LifecyclePipe` runs the install scripts of trusted packages only, dependencies before their dependents.
+5. **Scripts.** `LifecyclePipe` runs the install scripts of trusted packages only, dependencies before their dependents. The scripts of the members follow in the same order, and the root's run last.
 6. **Record.** The lockfile and the installed state are written only if their content changed.
 
 ## Inside resolution
@@ -172,7 +173,7 @@ Abbreviated manifests leave out `libc`, which tells a Linux package's glibc and 
 
 ## From the store to `node_modules`
 
-A package travels through three places. The global store holds one copy per machine; each project clones the entries it uses into its virtual store, links every package's dependencies beside it, and links only its direct dependencies at the top:
+A package travels through three places. The global store holds one copy per machine; each project clones the entries it uses into its virtual store, links every package's dependencies beside it, and links only its direct dependencies at the top. A workspace has one virtual store, at its root, and each member's `node_modules` links into it:
 
 ```mermaid
 flowchart TB
@@ -186,6 +187,7 @@ flowchart TB
 - **The cheapest import the filesystem has.** On macOS a whole store entry is cloned with a single `clonefile` call, however many files it holds. Elsewhere each file is reflinked (Btrfs, XFS, ReFS), else hard-linked, else copied. The first time a method fails, every later import in the run starts from the next one, so a filesystem without reflinks pays for that failure once, not once per file.
 - **Links while importing.** Symlinks may point at entries that aren't imported yet, so imports and links run side by side, each 16 at a time. Bins are linked after both, since linking a bin makes its file executable.
 - **Prune only what changed.** A fresh `node_modules` has nothing to prune. Otherwise craft removes the links and entries the new graph doesn't have, and leaves the rest untouched.
+- **Sources are never deleted.** `node_modules` can hold symlinks into source folders, so `fsutil` checks every removal against the folders of the workspace and refuses one that would take a source with it.
 
 ## Concurrency at a glance
 
@@ -203,7 +205,7 @@ flowchart TB
 
 Put together, those choices are what the [benchmarks](../guide/benchmarks) measure:
 
-- **Doing nothing costs nothing.** An installed project answers in about 6 ms, from two file reads, against pnpm's 35 ms and npm and Yarn's 670–900 ms.
+- **Doing nothing costs nothing.** An installed project answers in about 6 ms, from a few file reads, against pnpm's 35 ms and npm and Yarn's 670–900 ms.
 - **One pass, not phases.** Resolving, downloading and extracting overlap, so the network, the CPUs and the disk all work at once.
 - **Every piece of work happens once per install.** One metadata load per name, one resolution per range, one download per version, one store entry for every project on the machine.
 - **Parsing only what's used.** Abbreviated metadata, read lazily, keeps memory at a fraction of the others' (71 MB against 401 MB and 2.9 GB) and saves the time that parsing would cost.

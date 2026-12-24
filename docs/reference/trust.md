@@ -19,6 +19,8 @@ Ran install scripts of bcrypt@6.0.0
 72 packages installed in 0.6s
 ```
 
+In a [workspace](/guide/workspaces#trust-at-the-root), craft writes to the root's `package.json`, whichever folder you are in.
+
 A package is trusted wherever it appears in the dependency tree. To stop trusting one, remove it from `trustedDependencies`.
 
 See [Install scripts](/guide/install-scripts) for how builds run.

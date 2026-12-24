@@ -24,7 +24,8 @@ async fn run() -> Result<()> {
 
     debug::trace!("CLI: {:?}", &cli);
 
-    let mut context = Context::from_env(cli.debug)?;
+    let location = package::locate(&std::env::current_dir()?)?;
+    let mut context = Context::from_env(location, cli.debug)?;
     context.reporter = Reporter::new(output_mode(&cli, context.ci));
     if cli.offline {
         context.registry.network_mode = NetworkMode::Offline;

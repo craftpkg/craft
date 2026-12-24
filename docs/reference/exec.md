@@ -20,6 +20,8 @@ craft exec eslint . --fix
 craft exec vitest run --reporter=dot
 ```
 
+In a [workspace](/guide/workspaces), that finds the bins of the member you are in first, then those of the root.
+
 A bin that isn't installed fails, suggesting [`craft dlx`](./dlx):
 
 ```text
