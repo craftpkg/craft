@@ -4,6 +4,7 @@ mod add;
 mod cache;
 mod cli;
 mod common;
+mod exact;
 mod install;
 mod layout;
 mod lockfile;

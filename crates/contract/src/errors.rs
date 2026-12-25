@@ -144,6 +144,10 @@ pub enum LockfileError {
     #[error("{dependency} is not in craft.lock; run `craft install` to update it")]
     NotLocked { dependency: String },
 
+    /// Another package in craft.lock records it, but its own entry is gone.
+    #[error("{dependency} is not in craft.lock; run `craft install` to update it")]
+    EntryLost { dependency: String },
+
     #[error(
         "craft.lock has lockfileVersion {found}, but this craft reads up to {supported}; upgrade craft"
     )]

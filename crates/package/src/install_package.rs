@@ -31,6 +31,9 @@ pub enum LockUse {
     Fresh,
     /// With exactly the package under this craft.lock key.
     Pinned(String),
+    /// With the package under this craft.lock key if it fits, else as `Preferred`: a locked
+    /// package recorded it as its dependency.
+    Recorded(String),
 }
 
 impl InstallPackage {
@@ -71,6 +74,11 @@ impl InstallPackage {
         self
     }
 
+    pub fn recorded(mut self, key: &str) -> Self {
+        self.lock_use = LockUse::Recorded(key.to_string());
+        self
+    }
+
     pub fn with_base_dir(mut self, base_dir: PathBuf) -> Self {
         self.base_dir = Some(base_dir);
         self
@@ -96,6 +104,7 @@ impl InstallPackage {
             LockUse::Preferred => format!("{request} (preferred)"),
             LockUse::Fresh => format!("{request} (fresh)"),
             LockUse::Pinned(key) => format!("{request} (pinned to {key})"),
+            LockUse::Recorded(key) => format!("{request} (recorded {key})"),
         }
     }
 
@@ -132,10 +141,12 @@ mod tests {
             react.to_cache_key(),
             react.clone().without_lock().to_cache_key(),
             react.clone().pinned("react@19.1.0").to_cache_key(),
-            react.pinned("react@19.2.0").to_cache_key(),
+            react.clone().pinned("react@19.2.0").to_cache_key(),
+            react.clone().recorded("react@19.1.0").to_cache_key(),
+            react.recorded("react@19.2.0").to_cache_key(),
         ]);
 
-        assert_eq!(keys.len(), 4);
+        assert_eq!(keys.len(), 6);
     }
 
     #[test]

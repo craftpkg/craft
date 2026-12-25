@@ -1,4 +1,5 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 use lockfile::{LockedPackage, LockedSource, Lockfile};
 use network::Integrity;
@@ -6,7 +7,7 @@ use node_semver::Version;
 use package::{LockUse, PlatformConstraints, VersionRequirement};
 
 use crate::git::GitSpec;
-use crate::{ArtifactSource, ResolvedArtifact};
+use crate::{ArtifactSource, NodeId, ResolvedArtifact};
 
 /// What `craft.lock` already decided, consulted before the registry or a git remote so an
 /// unchanged project resolves without metadata requests.
@@ -16,7 +17,23 @@ pub struct LockPreferences {
     git_commits: HashMap<String, String>,
     /// Every locked package a request can be pinned to, by its craft.lock key.
     pins: HashMap<String, Pin>,
+    /// What each locked package that isn't refreshed resolved its own dependencies to.
+    recorded: HashMap<Release, RecordedDependencies>,
+    /// Every craft.lock key, whatever the source.
+    keys: HashSet<String>,
 }
+
+/// What craft.lock says a package's dependencies resolved to: name → craft.lock key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecordedDependencies {
+    /// Optional ones included.
+    pub dependencies: BTreeMap<String, String>,
+    pub peers: BTreeMap<String, String>,
+}
+
+/// A package at one version and source, regardless of its peers. The id alone lacks the version of
+/// a local folder.
+type Release = (NodeId, String);
 
 #[derive(Debug)]
 enum Pin {
@@ -34,9 +51,10 @@ struct LockedVersion {
 }
 
 impl LockPreferences {
-    /// `refreshed` packages answer only requests pinned to them. One package can have several
-    /// keys, one per set of peers, so refreshing any of them refreshes the package.
-    pub fn from_lockfile(lockfile: &Lockfile, refreshed: &BTreeSet<String>) -> Self {
+    /// `refreshed` packages answer only requests that name their key, and their own recorded
+    /// dependencies are ignored. One package can have several keys, one per set of peers, so
+    /// refreshing any of them refreshes the package. `root` is the directory craft.lock is in.
+    pub fn from_lockfile(lockfile: &Lockfile, refreshed: &BTreeSet<String>, root: &Path) -> Self {
         let refreshed_releases: HashSet<_> = refreshed
             .iter()
             .filter_map(|key| lockfile.packages.get(key))
@@ -45,16 +63,36 @@ impl LockPreferences {
 
         let mut preferences = Self::default();
         for (key, package) in &lockfile.packages {
+            preferences.keys.insert(key.clone());
+            let is_refreshed = refreshed_releases.contains(&release(package));
+            if !is_refreshed {
+                preferences.record(package, root);
+            }
             let Some(pin) = Pin::from_locked(package) else {
                 continue;
             };
-            let is_refreshed = refreshed_releases.contains(&release(package));
             if !is_refreshed {
                 preferences.prefer(&pin);
             }
             preferences.pins.insert(key.clone(), pin);
         }
         preferences
+    }
+
+    /// Keys that differ only in peers record the same dependencies, so the first one stands for all.
+    fn record(&mut self, package: &LockedPackage, root: &Path) {
+        let artifact = locked_artifact(package, root);
+        self.recorded
+            .entry((artifact.node_id(), artifact.version))
+            .or_insert_with(|| RecordedDependencies {
+                dependencies: package
+                    .dependencies
+                    .iter()
+                    .chain(&package.optional_dependencies)
+                    .map(|(name, key)| (name.clone(), key.clone()))
+                    .collect(),
+                peers: BTreeMap::new(),
+            });
     }
 
     fn prefer(&mut self, pin: &Pin) {
@@ -74,6 +112,21 @@ impl LockPreferences {
         }
     }
 
+    /// `None` when craft.lock lacks the package or it is being refreshed.
+    pub fn recorded_dependencies(
+        &self,
+        artifact: &ResolvedArtifact,
+    ) -> Option<&RecordedDependencies> {
+        self.recorded
+            .get(&(artifact.node_id(), artifact.version.clone()))
+    }
+
+    /// Whether `lock_use` names a recorded package that has no entry of its own, as after merging
+    /// craft.lock by hand.
+    pub fn has_lost(&self, lock_use: &LockUse) -> bool {
+        matches!(lock_use, LockUse::Recorded(key) if !self.keys.contains(key))
+    }
+
     /// The locked version `lock_use` allows for a registry request.
     pub fn registry(
         &self,
@@ -88,6 +141,9 @@ impl LockPreferences {
                 Pin::Registry(locked) => Some(locked),
                 Pin::Git { .. } => None,
             },
+            LockUse::Recorded(key) => self
+                .recorded_version(key, name, requirement)
+                .or_else(|| self.highest(name, requirement)),
         };
         locked.map(LockedVersion::artifact)
     }
@@ -98,25 +154,44 @@ impl LockPreferences {
         let clone_url = GitSpec::parse(spec)?.clone_url;
         match lock_use {
             LockUse::Fresh => None,
-            LockUse::Preferred => self.git_commits.get(&clone_url).map(String::as_str),
-            LockUse::Pinned(key) => match self.pins.get(key)? {
-                Pin::Git { url, commit } if *url == clone_url => Some(commit),
-                _ => None,
-            },
+            LockUse::Preferred => self.preferred_commit(&clone_url),
+            LockUse::Pinned(key) => self.pinned_commit(key, &clone_url),
+            LockUse::Recorded(key) => self
+                .pinned_commit(key, &clone_url)
+                .or_else(|| self.preferred_commit(&clone_url)),
         }
     }
 
-    /// The highest locked version of `name` that satisfies `requirement`; for a dist-tag, the
-    /// highest locked version at all, since the lockfile pins what the tag meant when locked.
+    fn preferred_commit(&self, clone_url: &str) -> Option<&str> {
+        self.git_commits.get(clone_url).map(String::as_str)
+    }
+
+    fn pinned_commit(&self, key: &str, clone_url: &str) -> Option<&str> {
+        match self.pins.get(key)? {
+            Pin::Git { url, commit } if url == clone_url => Some(commit),
+            _ => None,
+        }
+    }
+
+    fn recorded_version(
+        &self,
+        key: &str,
+        name: &str,
+        requirement: &VersionRequirement,
+    ) -> Option<&LockedVersion> {
+        let Pin::Registry(locked) = self.pins.get(key)? else {
+            return None;
+        };
+        let fits = locked.name == name && accepts(requirement, &locked.version);
+        fits.then_some(locked)
+    }
+
+    /// The highest locked version of `name` that satisfies `requirement`.
     fn highest(&self, name: &str, requirement: &VersionRequirement) -> Option<&LockedVersion> {
         self.registry
             .get(name)?
             .iter()
-            .filter(|locked| match requirement {
-                VersionRequirement::Exact(version) => locked.version == *version,
-                VersionRequirement::Range(range) => range.satisfies(&locked.version),
-                VersionRequirement::Tag(_) => true,
-            })
+            .filter(|locked| accepts(requirement, &locked.version))
             .max_by(|a, b| a.version.cmp(&b.version))
     }
 }
@@ -168,6 +243,47 @@ fn release(package: &LockedPackage) -> (&str, &str, &LockedSource) {
     (&package.name, &package.version, &package.resolution)
 }
 
+/// The package as an install resolves it, its local paths absolute again.
+fn locked_artifact(package: &LockedPackage, root: &Path) -> ResolvedArtifact {
+    let absolute = |path: &str| fsutil::normalize_lexically(&root.join(path));
+    let source = match &package.resolution {
+        LockedSource::Registry { tarball, .. } => ArtifactSource::Registry {
+            tarball_url: tarball.clone(),
+        },
+        LockedSource::Tarball { url, .. } => ArtifactSource::Tarball { url: url.clone() },
+        LockedSource::LocalTarball { path, .. } => ArtifactSource::LocalTarball {
+            path: absolute(path),
+        },
+        LockedSource::Directory { path } => ArtifactSource::Directory {
+            path: absolute(path),
+        },
+        LockedSource::Link { path } => ArtifactSource::Link {
+            path: absolute(path),
+        },
+        LockedSource::Git { url, commit } => ArtifactSource::Git {
+            url: url.clone(),
+            sha: commit.clone(),
+        },
+    };
+    ResolvedArtifact {
+        name: package.name.clone(),
+        version: package.version.clone(),
+        source,
+        integrity: None,
+        package: None,
+        platform: PlatformConstraints::default(),
+    }
+}
+
+/// A dist-tag accepts any version, since the lockfile pins what the tag meant when locked.
+fn accepts(requirement: &VersionRequirement, version: &Version) -> bool {
+    match requirement {
+        VersionRequirement::Exact(exact) => version == exact,
+        VersionRequirement::Range(range) => range.satisfies(version),
+        VersionRequirement::Tag(_) => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,7 +300,7 @@ mod tests {
     }
 
     fn preferences() -> LockPreferences {
-        LockPreferences::from_lockfile(&lockfile(), &BTreeSet::new())
+        LockPreferences::from_lockfile(&lockfile(), &BTreeSet::new(), Path::new("/work/app"))
     }
 
     fn lockfile() -> Lockfile {
@@ -232,6 +348,10 @@ mod tests {
         LockUse::Pinned(key.to_string())
     }
 
+    fn recorded(key: &str) -> LockUse {
+        LockUse::Recorded(key.to_string())
+    }
+
     #[test]
     fn test_prefers_the_highest_locked_version_in_range() {
         assert_eq!(locked_version("^18.0.0"), Some("18.3.1".to_string()));
@@ -262,9 +382,88 @@ mod tests {
     }
 
     #[test]
+    fn test_recorded_versions_fall_back_when_they_no_longer_fit() {
+        let preferences = preferences();
+        let version = |key: &str, spec: &str| version(&preferences, &recorded(key), spec);
+
+        assert_eq!(version("react@18.3.1", ">=18"), Some("18.3.1".to_string()));
+        assert_eq!(
+            version("react@18.3.1", "latest"),
+            Some("18.3.1".to_string())
+        );
+        assert_eq!(version("react@18.3.1", "^19"), Some("19.2.0".to_string()));
+        assert_eq!(version("lib@git", ">=18"), Some("19.2.0".to_string()));
+        assert_eq!(version("react@18.3.1", "^20"), None);
+    }
+
+    #[test]
+    fn test_recorded_commits_are_told_apart_by_key() {
+        let mut lockfile = lockfile();
+        let mut other = lockfile.packages["lib@git"].clone();
+        other.resolution = LockedSource::Git {
+            url: "https://github.com/o/lib.git".to_string(),
+            commit: "def456".to_string(),
+        };
+        lockfile.packages.insert("lib@git2".to_string(), other);
+        let preferences =
+            LockPreferences::from_lockfile(&lockfile, &BTreeSet::new(), Path::new("/work/app"));
+        let commit = |key: &str| preferences.git_commit(&recorded(key), "github:o/lib");
+
+        assert_eq!(commit("lib@git"), Some("abc123"));
+        assert_eq!(commit("lib@git2"), Some("def456"));
+        assert_eq!(commit("react@18.3.1"), Some("def456"));
+    }
+
+    #[test]
+    fn test_records_the_dependencies_of_local_packages_by_their_path() {
+        let source = LockedSource::Directory {
+            path: "../shared/lib".to_string(),
+        };
+        let mut lib = LockedPackage::new("lib", "1.0.0", source);
+        lib.dependencies
+            .insert("react".to_string(), "react@18.3.1".to_string());
+        lib.optional_dependencies
+            .insert("vue".to_string(), "vue@3.0.0".to_string());
+        let key = "lib@file:../shared/lib";
+        let mut lockfile = lockfile();
+        lockfile.packages.insert(key.to_string(), lib);
+        let artifact = |version: &str, dir: &str| ResolvedArtifact {
+            name: "lib".to_string(),
+            version: version.to_string(),
+            source: ArtifactSource::Directory {
+                path: fsutil::normalize_lexically(Path::new(dir)),
+            },
+            integrity: None,
+            package: None,
+            platform: PlatformConstraints::default(),
+        };
+        let recorded = |refreshed: &[&str], version: &str, dir: &str| {
+            let refreshed = refreshed.iter().map(ToString::to_string).collect();
+            LockPreferences::from_lockfile(&lockfile, &refreshed, Path::new("/work/app"))
+                .recorded_dependencies(&artifact(version, dir))
+                .cloned()
+        };
+
+        assert_eq!(
+            recorded(&[], "1.0.0", "/work/shared/lib"),
+            Some(RecordedDependencies {
+                dependencies: BTreeMap::from([
+                    ("react".to_string(), "react@18.3.1".to_string()),
+                    ("vue".to_string(), "vue@3.0.0".to_string()),
+                ]),
+                peers: BTreeMap::new(),
+            })
+        );
+        assert_eq!(recorded(&[], "1.1.0", "/work/shared/lib"), None);
+        assert_eq!(recorded(&[], "1.0.0", "/work/app/lib"), None);
+        assert_eq!(recorded(&[key], "1.0.0", "/work/shared/lib"), None);
+    }
+
+    #[test]
     fn test_refreshed_packages_only_answer_pins() {
         let refreshed = BTreeSet::from(["react@19.2.0".to_string(), "lib@git".to_string()]);
-        let preferences = LockPreferences::from_lockfile(&lockfile(), &refreshed);
+        let preferences =
+            LockPreferences::from_lockfile(&lockfile(), &refreshed, Path::new("/work/app"));
 
         assert_eq!(
             version(&preferences, &LockUse::Preferred, ">=18"),

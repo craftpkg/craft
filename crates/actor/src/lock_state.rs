@@ -15,6 +15,9 @@ use resolver::ResolutionGraph;
 use crate::active_workspace::installed_dependencies;
 use crate::install_actor::manifest_packages;
 
+/// Raise it when an unchanged lockfile has to be laid out differently.
+const LAYOUT: &str = "layout: 2\n";
+
 /// What craft.lock records for the package `id`. A member it doesn't know was added after the last
 /// install.
 pub(crate) fn locked_importer<'a>(
@@ -111,7 +114,7 @@ fn installed_state(lockfile: &Lockfile, mode: &InstallMode<'_>) -> Result<String
         .collect();
     let bins = linked_member_bins(lockfile, mode.workspace);
     Ok(format!(
-        "{}{}\n{omitted}{kept}{bins}",
+        "{}{}\n{LAYOUT}{omitted}{kept}{bins}",
         lockfile.render()?,
         mode.policy.describe()
     ))
@@ -512,7 +515,11 @@ mod tests {
                 kept_dev: Vec::new(),
             };
             let lockfile = lockfile(&[(".", "*", member)]);
-            let without_bins = format!("{}{}\n", lockfile.render().unwrap(), policy.describe());
+            let without_bins = format!(
+                "{}{}\n{LAYOUT}",
+                lockfile.render().unwrap(),
+                policy.describe()
+            );
             let state = installed_state(&lockfile, &mode).unwrap();
             state.strip_prefix(&without_bins).unwrap().to_string()
         };

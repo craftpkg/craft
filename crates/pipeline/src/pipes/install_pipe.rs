@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use contract::{Context, Pipeline, Result};
+use contract::{Context, LockfileError, Pipeline, Result};
 use futures::stream::{self, StreamExt};
 use lockfile::{Lockfile, ROOT_IMPORTER};
 use package::{
@@ -60,7 +60,7 @@ impl InstallPipe {
     }
 
     /// Resolves against `lockfile` first, so locked versions need no registry metadata. The
-    /// packages under the `refreshed` keys answer only the requests pinned to them.
+    /// packages under the `refreshed` keys answer only the requests that name their key.
     pub fn with_lockfile(
         mut self,
         lockfile: Option<&Lockfile>,
@@ -96,7 +96,7 @@ impl InstallPipe {
         let is_root = importer.id == ROOT_IMPORTER;
         let target = match self.resolve_direct(importer, package).await {
             Ok(target) => target,
-            Err(error) if package.is_optional && !is_invalid_name(&error) => {
+            Err(error) if package.is_optional && !is_never_skipped(&error) => {
                 let dependent = if is_root {
                     String::new()
                 } else {
@@ -240,7 +240,7 @@ impl InstallPipe {
     /// Records the package's peers and resolves each required one on its own, so it can be
     /// installed when nothing above the package provides it. A peer the package also lists as a
     /// dependency is just that dependency. A candidate that fails to resolve is not an error,
-    /// invalid names aside: the peer is usually provided.
+    /// unless it is never skipped: the peer is usually provided.
     async fn resolve_peer_candidates(
         &self,
         artifact: &ResolvedArtifact,
@@ -267,7 +267,7 @@ impl InstallPipe {
                     InstallPackage::new(peer.name.clone(), Some(peer.range.clone()), false);
                 match self.resolve_package(&package, ancestry).await {
                     Ok(node_id) => Some(node_id),
-                    Err(error) if is_invalid_name(&error) => return Err(error),
+                    Err(error) if is_never_skipped(&error) => return Err(error),
                     Err(error) => {
                         debug::warning!(
                             "Peer {} of {} not resolvable: {error:#}",
@@ -347,6 +347,10 @@ impl InstallPipe {
         for (name, spec) in manifest.optional_dependencies() {
             declared.insert(name, (spec, DependencyKind::Optional));
         }
+        let recorded = &self
+            .resolver
+            .recorded_dependencies(artifact)
+            .unwrap_or_default();
         let base_dir = &dependency_base_dir(artifact, &self.context);
         debug::info!(
             "Resolving dependencies for {}: {:?}",
@@ -358,9 +362,13 @@ impl InstallPipe {
             .map(|(name, (spec, kind))| async move {
                 let package = InstallPackage::new(name.clone(), Some(spec.clone()), false)
                     .with_base_dir(base_dir.clone());
+                let package = match recorded.dependencies.get(&name) {
+                    Some(key) => package.recorded(key),
+                    None => package,
+                };
                 let target = match self.resolve_package(&package, ancestry).await {
                     Ok(target) => target,
-                    Err(error) if is_invalid_name(&error) => return Err(error),
+                    Err(error) if is_never_skipped(&error) => return Err(error),
                     Err(error) if kind == DependencyKind::Optional => {
                         self.context.reporter.warn(format!(
                             "skipping optional dependency {package} of {}: {error:#}",
@@ -459,18 +467,24 @@ fn validate_names(importer: &ImporterRequest) -> Result<()> {
     Ok(())
 }
 
-/// Every result, or an error. An invalid name is reported ahead of any other failure, which could
-/// otherwise pass for a reason to skip an optional package.
+/// Every result, or an error. One that is never skipped is reported ahead of any other failure,
+/// which could otherwise pass for a reason to skip an optional package.
 fn all_resolved<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
     let (resolved, mut errors): (Vec<_>, Vec<_>) =
         results.into_iter().partition(|result| result.is_ok());
-    let invalid_name = errors
+    let never_skipped = errors
         .iter()
-        .position(|error| error.as_ref().is_err_and(is_invalid_name));
-    if let Some(position) = invalid_name {
+        .position(|error| error.as_ref().is_err_and(is_never_skipped));
+    if let Some(position) = never_skipped {
         errors.swap(0, position);
     }
     errors.into_iter().take(1).chain(resolved).collect()
+}
+
+/// Whether an error fails the install even below an optional dependency or an unused peer.
+fn is_never_skipped(error: &anyhow::Error) -> bool {
+    let is_entry_lost = matches!(error.downcast_ref(), Some(LockfileError::EntryLost { .. }));
+    is_entry_lost || is_invalid_name(error)
 }
 
 fn failure_message(package: &InstallPackage, ancestry: &[NodeId]) -> String {

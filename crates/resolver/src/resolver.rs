@@ -1,4 +1,4 @@
-use crate::locked::LockPreferences;
+use crate::locked::{LockPreferences, RecordedDependencies};
 use crate::sources::{
     resolve_directory, resolve_git, resolve_link, resolve_local_tarball, resolve_path,
     resolve_remote_tarball,
@@ -39,15 +39,25 @@ impl Resolver {
     }
 
     /// Answers requests from `lockfile` as their [`package::LockUse`] allows. The packages under
-    /// the `refreshed` keys are not preferred for anything, only pinned to.
+    /// the `refreshed` keys are not preferred for anything; they answer only requests that
+    /// name their key.
     pub fn with_lockfile(mut self, lockfile: &Lockfile, refreshed: &BTreeSet<String>) -> Self {
-        self.locked = LockPreferences::from_lockfile(lockfile, refreshed);
+        self.locked = LockPreferences::from_lockfile(lockfile, refreshed, &self.context.root);
         self
     }
 
     pub fn frozen(mut self) -> Self {
         self.is_frozen = true;
         self
+    }
+
+    /// What craft.lock says `artifact`'s own dependencies resolved to; `None` when it lacks the
+    /// package or the package is being refreshed.
+    pub fn recorded_dependencies(
+        &self,
+        artifact: &ResolvedArtifact,
+    ) -> Option<RecordedDependencies> {
+        self.locked.recorded_dependencies(artifact).cloned()
     }
 
     /// Resolves registry specs against craft.lock, then the registry; local and URL specs are copied or
@@ -57,6 +67,14 @@ impl Resolver {
         let spec = DependencySpec::parse(&package.name, package.version.as_deref())?;
         let requested_name = package.version.is_some().then_some(package.name.as_str());
         let base_dir = package.base_dir.as_deref().unwrap_or(&self.context.project);
+
+        let is_lost = self.is_frozen && self.locked.has_lost(&package.lock_use);
+        if is_lost {
+            return Err(LockfileError::EntryLost {
+                dependency: package.to_string(),
+            }
+            .into());
+        }
 
         match &spec {
             DependencySpec::Registry { name, requirement }
