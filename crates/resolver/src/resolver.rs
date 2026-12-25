@@ -1,18 +1,20 @@
-use crate::locked::{LockPreferences, RecordedDependencies};
+use crate::locked::{LockPreferences, LockedTarball, RecordedDependencies};
 use crate::sources::{
-    resolve_directory, resolve_git, resolve_link, resolve_local_tarball, resolve_path,
-    resolve_remote_tarball,
+    RemoteTarball, fetch_remote_tarball, resolve_directory, resolve_git, resolve_link,
+    resolve_local_tarball, resolve_path, stored_tarball,
 };
 use crate::{ArtifactSource, NpmResolver, ResolvedArtifact, download_artifact::DownloadArtifact};
 use anyhow::{Context as _, anyhow};
 use contract::{Context, LockfileError, Result, SpecError};
-use lockfile::Lockfile;
+use lockfile::{LockedSource, Lockfile};
 use network::Network;
 use package::{DependencySpec, InstallPackage, LockUse};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+type TarballSlot = Arc<Mutex<Option<RemoteTarball>>>;
 
 #[derive(Debug)]
 pub struct Resolver {
@@ -24,6 +26,8 @@ pub struct Resolver {
     context: Context,
     // File-level locks to prevent concurrent downloads to the same file
     download_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    // One slot per tarball URL, so each is downloaded once and has the same contents for all.
+    remote_tarballs: Mutex<HashMap<String, TarballSlot>>,
 }
 
 impl Resolver {
@@ -35,6 +39,7 @@ impl Resolver {
             network: Network::new(&context.registry),
             context: context.clone(),
             download_locks: Arc::new(Mutex::new(HashMap::new())),
+            remote_tarballs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -43,6 +48,24 @@ impl Resolver {
     /// name their key.
     pub fn with_lockfile(mut self, lockfile: &Lockfile, refreshed: &BTreeSet<String>) -> Self {
         self.locked = LockPreferences::from_lockfile(lockfile, refreshed, &self.context.root);
+        self
+    }
+
+    /// Lets the tarball URLs that `packages` ask for afresh have new contents, for every package
+    /// that depends on them.
+    pub fn accepting_fresh<'p>(
+        mut self,
+        packages: impl IntoIterator<Item = &'p InstallPackage>,
+    ) -> Self {
+        let fresh = packages
+            .into_iter()
+            .filter(|package| package.lock_use == LockUse::Fresh);
+        for package in fresh {
+            let spec = DependencySpec::parse(&package.name, package.version.as_deref());
+            if let Ok(DependencySpec::Tarball { url, .. }) = spec {
+                self.locked.unlock_tarball(&tarball_source(&url));
+            }
+        }
         self
     }
 
@@ -142,7 +165,8 @@ impl Resolver {
                 resolve_link(requested_name, resolve_path(base_dir, path)).await
             }
             DependencySpec::Tarball { url, .. } => {
-                resolve_remote_tarball(&self.context, &self.network, requested_name, url).await
+                self.resolve_remote_tarball(package, requested_name, url)
+                    .await
             }
             DependencySpec::Git { url, .. } => {
                 let locked_commit = self.locked.git_commit(&package.lock_use, url);
@@ -166,6 +190,52 @@ impl Resolver {
             }
             .into()),
         }
+    }
+
+    async fn resolve_remote_tarball(
+        &self,
+        package: &InstallPackage,
+        requested_name: Option<&str>,
+        url: &str,
+    ) -> Result<ResolvedArtifact> {
+        let locked = self.locked.tarball(&package.lock_use, &tarball_source(url));
+        let is_missing = self.is_frozen && locked == LockedTarball::Unlocked;
+        if is_missing {
+            return Err(LockfileError::NotLocked {
+                dependency: package.to_string(),
+            }
+            .into());
+        }
+
+        match self.remote_tarball(url, &locked).await? {
+            RemoteTarball::Stored(integrity) => {
+                let source = ArtifactSource::Tarball {
+                    url: url.to_string(),
+                };
+                stored_tarball(&self.context, requested_name, source, integrity).await
+            }
+            RemoteTarball::Changed { expected, actual } => Err(LockfileError::TarballChanged {
+                expected,
+                actual,
+                update: update_command(package),
+            }
+            .into()),
+        }
+    }
+
+    async fn remote_tarball(&self, url: &str, locked: &LockedTarball) -> Result<RemoteTarball> {
+        let slot = {
+            let mut tarballs = self.remote_tarballs.lock().await;
+            tarballs.entry(url.to_string()).or_default().clone()
+        };
+        let mut fetched = slot.lock().await;
+        if let Some(tarball) = fetched.as_ref() {
+            return Ok(tarball.clone());
+        }
+        let network_mode = self.context.registry.network_mode;
+        let tarball =
+            fetch_remote_tarball(&self.context, &self.network, network_mode, url, locked).await?;
+        Ok(fetched.insert(tarball).clone())
     }
 
     pub async fn download(
@@ -205,6 +275,22 @@ impl Resolver {
             key: artifact.to_cache_key(),
             path: file_path,
         })
+    }
+}
+
+fn tarball_source(url: &str) -> LockedSource {
+    LockedSource::Tarball {
+        url: url.to_string(),
+        integrity: None,
+    }
+}
+
+/// The command that accepts new contents for the tarball `package` asks for. Only the project's
+/// own dependencies, which are pinned, can be updated by name.
+fn update_command(package: &InstallPackage) -> String {
+    match package.lock_use {
+        LockUse::Pinned(_) => format!("craft update {}", package.name),
+        _ => "craft update".to_string(),
     }
 }
 

@@ -6,6 +6,9 @@ use testkit::{MockRegistry, PackageFixture};
 use crate::common::{Project, block_on};
 use crate::random_trees::assert_matches_lockfile;
 
+const ORIGINAL_MS: &str = "module.exports = 'original';\n";
+const CHANGED_MS: &str = "module.exports = 'changed';\n";
+
 #[test]
 fn deeper_dependencies_stay_on_their_locked_version() {
     for args in [&["ci"][..], &["install", "--frozen-lockfile"], &["install"]] {
@@ -286,6 +289,252 @@ fn an_install_settles_the_peers_left_by_a_remove() {
     assert_install_settles_the_lockfile(&project);
 }
 
+#[test]
+fn refuses_a_tarball_that_changed_since_it_was_locked() {
+    for (dependency, update) in [("ms", "craft update ms"), ("a", "craft update")] {
+        for command in ["ci", "install"] {
+            let registry = MockRegistry::start();
+            let project = replaced_tarball(&registry, dependency);
+            let lockfile = project.read_file("craft.lock");
+
+            project.craft().arg(command).assert().failure().stderr(
+                contains("\n  caused by: tarball integrity mismatch: expected sha512-").and(
+                    contains(format!(
+                        "\n  hint: the file has changed since craft.lock was written; \
+                     if you expected that, run `{update}`\n"
+                    )),
+                ),
+            );
+
+            assert_eq!(project.read_file("craft.lock"), lockfile);
+        }
+    }
+}
+
+#[test]
+fn a_changed_tarball_is_not_skipped_as_optional_or_as_a_peer() {
+    let registry = MockRegistry::start();
+    let url = registry.tarball_url("ms", "2.0.0");
+    let ms = || PackageFixture::new("ms", "2.0.0");
+    registry
+        .publish(PackageFixture::new("optional", "1.0.0").optional_dependency("ms", &url))
+        .publish(PackageFixture::new("peer", "1.0.0").peer_dependency("ms", &url));
+    let manifests = [
+        json!({ "optionalDependencies": { "ms": url } }),
+        json!({ "dependencies": { "optional": "1.0.0" } }),
+        json!({ "dependencies": { "peer": "1.0.0" } }),
+    ];
+    for manifest in manifests {
+        registry.publish(ms());
+        let project = Project::new(&registry, manifest.clone());
+        project.craft().arg("install").assert().success();
+        registry.publish(ms().file("index.js", CHANGED_MS));
+        remove_installed_files(&project);
+
+        for command in ["ci", "install"] {
+            project
+                .craft()
+                .arg(command)
+                .assert()
+                .failure()
+                .stderr(contains("tarball integrity mismatch"));
+        }
+    }
+}
+
+#[test]
+fn update_accepts_a_changed_tarball() {
+    // `a` depends on the same URL, which has one hash for both.
+    for dependencies in [&["ms"][..], &["ms", "a"]] {
+        let registry = MockRegistry::start();
+        let project = project_with_tarball(&registry, dependencies);
+        let old_lockfile = project.read_file("craft.lock");
+        registry.publish(PackageFixture::new("ms", "2.0.0").file("index.js", CHANGED_MS));
+
+        project.craft().args(["update", "ms"]).assert().success();
+
+        assert_eq!(project.require("ms"), Ok(json!("changed")));
+        assert_ne!(project.read_file("craft.lock"), old_lockfile);
+        assert_eq!(tarball_entries(&project), 1, "the old entry is pruned");
+        project.craft().arg("ci").assert().success();
+        assert_eq!(project.require("ms"), Ok(json!("changed")));
+    }
+}
+
+#[test]
+fn update_accepts_a_changed_deeper_tarball() {
+    let registry = MockRegistry::start();
+    let project = project_with_tarball(&registry, &["a"]);
+    registry.publish(PackageFixture::new("ms", "2.0.0").file("index.js", CHANGED_MS));
+
+    project.craft().args(["update", "a"]).assert().success();
+    assert_eq!(ms_contents_of_a(&project), "original");
+
+    project.craft().arg("update").assert().success();
+    assert_eq!(ms_contents_of_a(&project), "changed");
+    project.craft().arg("ci").assert().success();
+}
+
+#[test]
+fn adding_a_tarball_url_again_accepts_changed_contents() {
+    let registry = MockRegistry::start();
+    let project = project_with_tarball(&registry, &["ms"]);
+    registry.publish(PackageFixture::new("ms", "2.0.0").file("index.js", CHANGED_MS));
+    let url = registry.tarball_url("ms", "2.0.0");
+
+    project.craft().args(["add", &url]).assert().success();
+
+    assert_eq!(project.require("ms"), Ok(json!("changed")));
+    project.craft().arg("ci").assert().success();
+}
+
+#[test]
+fn offline_updates_use_the_earlier_download() {
+    for flag in ["--offline", "--prefer-offline"] {
+        let registry = MockRegistry::start();
+        let project = project_with_tarball(&registry, &["ms"]);
+        registry.publish(PackageFixture::new("ms", "2.0.0").file("index.js", CHANGED_MS));
+        let lockfile = project.read_file("craft.lock");
+
+        project
+            .craft()
+            .args(["update", "ms", flag])
+            .assert()
+            .success();
+
+        assert_eq!(project.require("ms"), Ok(json!("original")));
+        assert_eq!(project.read_file("craft.lock"), lockfile);
+    }
+}
+
+#[test]
+fn a_tarball_in_the_store_needs_no_server() {
+    let registry = MockRegistry::start();
+    let project = project_with_tarball(&registry, &["ms"]);
+    registry.remove_tarball("ms", "2.0.0");
+
+    project.craft().arg("ci").assert().success();
+
+    assert_eq!(project.require("ms"), Ok(json!("original")));
+}
+
+#[test]
+fn an_older_download_from_another_project_is_replaced() {
+    let registry = MockRegistry::start();
+    let old = project_with_tarball(&registry, &["ms"]);
+    let new = old.sibling(old.package_json());
+    registry.publish(PackageFixture::new("ms", "2.0.0").file("index.js", CHANGED_MS));
+
+    new.craft().args(["update", "ms"]).assert().success();
+
+    for (project, contents) in [(&old, "original"), (&new, "changed")] {
+        project.craft().arg("ci").assert().success();
+        assert_eq!(project.require("ms"), Ok(json!(contents)));
+    }
+}
+
+#[test]
+fn an_earlier_download_that_does_not_match_is_downloaded_again() {
+    let registry = MockRegistry::start();
+    let project = project_with_tarball(&registry, &["ms"]);
+    for entry in project.store_entries() {
+        let path = project.store_dir().join(&entry);
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).expect("remove store entry");
+        } else {
+            let other = PackageFixture::new("ms", "2.0.0").file("index.js", CHANGED_MS);
+            std::fs::write(&path, other.tarball()).expect("replace the download");
+        }
+    }
+
+    project.craft().arg("ci").assert().success();
+
+    assert_eq!(project.require("ms"), Ok(json!("original")));
+}
+
+#[test]
+fn a_locked_tarball_without_a_hash_gets_one() {
+    let registry = MockRegistry::start();
+    let project = project_with_tarball(&registry, &["ms"]);
+    let locked = project.read_file("craft.lock");
+    let mut lock = lockfile(&project);
+    let packages = lock["packages"].as_object_mut().expect("packages");
+    for package in packages.values_mut() {
+        let resolution = package["resolution"].as_object_mut().expect("resolution");
+        assert!(resolution.remove("integrity").is_some());
+    }
+    project.write_file("craft.lock", &lock.to_string());
+
+    remove_installed_files(&project);
+
+    project
+        .craft()
+        .args(["install", "--frozen-lockfile"])
+        .assert()
+        .success();
+    std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
+    project.craft().arg("install").assert().success();
+
+    assert_eq!(project.read_file("craft.lock"), locked);
+}
+
+#[test]
+fn downloads_a_tarball_url_once_per_install() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("ms", "2.0.0"));
+    let url = registry.tarball_url("ms", "2.0.0");
+    let project = Project::new(
+        &registry,
+        json!({ "dependencies": { "x": "file:./x", "y": "file:./y" } }),
+    );
+    for name in ["x", "y"] {
+        let manifest = json!({ "name": name, "version": "1.0.0", "dependencies": { "ms": url } });
+        project.write_file(&format!("{name}/package.json"), &manifest.to_string());
+    }
+    let downloads = || {
+        let paths = registry.requested_paths();
+        paths.iter().filter(|path| url.ends_with(*path)).count()
+    };
+
+    project.craft().arg("install").assert().success();
+    assert_eq!(downloads(), 1);
+
+    remove_installed_files(&project);
+    project.craft().arg("ci").assert().success();
+    assert_eq!(downloads(), 2);
+
+    registry.publish(PackageFixture::new("ms", "2.0.0").file("index.js", CHANGED_MS));
+    remove_installed_files(&project);
+    project.craft().arg("ci").assert().failure();
+    assert_eq!(downloads(), 3);
+}
+
+#[test]
+fn a_deeper_tarball_missing_from_the_lockfile_fails_a_frozen_install() {
+    let registry = MockRegistry::start();
+    let project = project_with_tarball(&registry, &["a"]);
+    let url = registry.tarball_url("ms", "2.0.0");
+    remove_locked_package(&project, &format!("ms@{url}"));
+
+    project
+        .craft()
+        .arg("ci")
+        .assert()
+        .failure()
+        .stderr(contains(format!("ms@{url} is not in craft.lock")));
+
+    // Neither does it when `a` doesn't record it.
+    let mut lock = lockfile(&project);
+    lock["packages"]["a@1.0.0"]["dependencies"] = json!({});
+    project.write_file("craft.lock", &lock.to_string());
+    project
+        .craft()
+        .arg("ci")
+        .assert()
+        .failure()
+        .stderr(contains(format!("ms@{url} is not in craft.lock")));
+}
+
 /// `craft install` leaves one version of the peer, which `craft ci` then installs silently.
 fn assert_install_settles_the_lockfile(project: &Project) {
     for command in ["install", "ci"] {
@@ -353,6 +602,55 @@ fn drifting_project(registry: &MockRegistry) -> Project {
         .publish(PackageFixture::new("c", "1.0.0").dependency("ms", "2.1.0"));
     project.craft().args(["add", "c"]).assert().success();
     project
+}
+
+/// `dependencies` out of `ms`, as a tarball URL, and `a`, which depends on the same URL; installed.
+fn project_with_tarball(registry: &MockRegistry, dependencies: &[&str]) -> Project {
+    let url = registry.tarball_url("ms", "2.0.0");
+    registry
+        .publish(PackageFixture::new("ms", "2.0.0").file("index.js", ORIGINAL_MS))
+        .publish(PackageFixture::new("a", "1.0.0").dependency("ms", &url));
+    let mut manifest = json!({ "dependencies": {} });
+    for name in dependencies {
+        let is_tarball = *name == "ms";
+        manifest["dependencies"][name] = json!(if is_tarball { &url } else { "^1.0.0" });
+    }
+    let project = Project::new(registry, manifest);
+    project.craft().arg("install").assert().success();
+    project
+}
+
+/// A project locked with `dependency`, whose tarball of `ms` was replaced on the server since and
+/// is in no cache.
+fn replaced_tarball(registry: &MockRegistry, dependency: &str) -> Project {
+    let project = project_with_tarball(registry, &[dependency]);
+    registry.publish(PackageFixture::new("ms", "2.0.0").file("index.js", CHANGED_MS));
+    remove_installed_files(&project);
+    project
+}
+
+fn remove_installed_files(project: &Project) {
+    std::fs::remove_dir_all(project.store_dir()).expect("remove the store");
+    std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
+}
+
+/// How many tarball URL packages `node_modules/.craft` holds.
+fn tarball_entries(project: &Project) -> usize {
+    std::fs::read_dir(project.path().join("node_modules/.craft"))
+        .expect("read the virtual store")
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().contains("@tarball+"))
+        .count()
+}
+
+/// What the `ms` that `a` loads exports.
+fn ms_contents_of_a(project: &Project) -> String {
+    let index = real_path(project, "a")
+        .with_file_name("ms")
+        .join("index.js");
+    let index = std::fs::read_to_string(index).expect("read index.js of ms");
+    let is_original = index == ORIGINAL_MS;
+    if is_original { "original" } else { "changed" }.to_string()
 }
 
 /// `plugin`, whose peer `core` has only 1.0.0 published.

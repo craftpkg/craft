@@ -67,7 +67,14 @@ impl InstallPipe {
         refreshed: &BTreeSet<String>,
     ) -> Self {
         if let Some(lockfile) = lockfile {
-            self.resolver = self.resolver.with_lockfile(lockfile, refreshed);
+            let requested = self
+                .importers
+                .iter()
+                .flat_map(|importer| &importer.packages);
+            self.resolver = self
+                .resolver
+                .with_lockfile(lockfile, refreshed)
+                .accepting_fresh(requested);
         }
         self
     }
@@ -516,8 +523,11 @@ fn all_resolved<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
 
 /// Whether an error fails the install even below an optional dependency or an unused peer.
 fn is_never_skipped(error: &anyhow::Error) -> bool {
-    let is_entry_lost = matches!(error.downcast_ref(), Some(LockfileError::EntryLost { .. }));
-    is_entry_lost || is_invalid_name(error)
+    let is_lockfile_broken = matches!(
+        error.downcast_ref(),
+        Some(LockfileError::EntryLost { .. } | LockfileError::TarballChanged { .. })
+    );
+    is_lockfile_broken || is_invalid_name(error)
 }
 
 fn failure_message(package: &InstallPackage, ancestry: &[NodeId]) -> String {

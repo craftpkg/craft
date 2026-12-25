@@ -1,13 +1,15 @@
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, anyhow, bail};
-use contract::{Context, PackageError, Result};
+use contract::{Context, IntegrityError, NetworkMode, PackageError, Result};
 use network::{Integrity, Network};
 use package::{PackageJson, PlatformConstraints};
 use tarball::gzip::unzip;
 
 use crate::git::{GitSpec, checkout, is_commit, resolve_commit};
-use crate::resolved_artifact::{git_package_dir, short_hash};
+use crate::locked::LockedTarball;
+use crate::resolved_artifact::{git_package_dir, short_hash, store_entry};
 use crate::{ArtifactSource, ResolvedArtifact};
 
 const COPY_EXCLUDED: [&str; 2] = ["node_modules", ".git"];
@@ -60,46 +62,76 @@ pub(crate) async fn resolve_local_tarball(
     let bytes = tokio::fs::read(&path)
         .await
         .with_context(|| format!("failed to read {}", path.display()))?;
-    let integrity = Integrity::sha512_of(&bytes);
-    extract(
-        context,
-        requested_name,
-        ArtifactSource::LocalTarball { path: path.clone() },
-        integrity,
-        &path,
-    )
-    .await
+    let integrity = store_tarball(context, &bytes)
+        .await
+        .with_context(|| format!("failed to extract {}", path.display()))?;
+    let source = ArtifactSource::LocalTarball { path };
+    stored_tarball(context, requested_name, source, integrity).await
 }
 
-/// A tarball URL: downloaded once per URL, then extracted by content hash.
-pub(crate) async fn resolve_remote_tarball(
+/// What became of a tarball URL, the same for every dependency on it.
+#[derive(Debug, Clone)]
+pub(crate) enum RemoteTarball {
+    /// Extracted into the store under this hash.
+    Stored(Integrity),
+    /// The server's file isn't the locked one.
+    Changed { expected: String, actual: String },
+}
+
+/// Puts the tarball at `url` in the store, from an earlier download where `locked` allows it. The
+/// download is kept per URL and shared with other projects, which may have locked another version
+/// of the file.
+pub(crate) async fn fetch_remote_tarball(
     context: &Context,
     network: &Network,
-    requested_name: Option<&str>,
+    network_mode: NetworkMode,
     url: &str,
-) -> Result<ResolvedArtifact> {
-    let cache_dir = context.store_dir();
-    fsutil::ensure_dir(&cache_dir).await?;
-    let tarball_path = cache_dir.join(format!("tarball-url-{}.tgz", short_hash(url)));
-    if !tarball_path.exists() {
-        network
-            .download(url, tarball_path.clone(), None)
-            .await
-            .with_context(|| format!("failed to download {url}"))?;
+    locked: &LockedTarball,
+) -> Result<RemoteTarball> {
+    let expected = match locked {
+        LockedTarball::Hash(expected) => Some(expected),
+        LockedTarball::Unlocked | LockedTarball::WithoutHash => None,
+    };
+    if let Some(expected) = expected {
+        let is_stored = tarball_entry(context, expected).exists();
+        if is_stored {
+            return Ok(RemoteTarball::Stored(expected.clone()));
+        }
     }
 
-    let bytes = tokio::fs::read(&tarball_path).await?;
-    let integrity = Integrity::sha512_of(&bytes);
-    extract(
-        context,
-        requested_name,
-        ArtifactSource::Tarball {
-            url: url.to_string(),
+    let cache_dir = context.store_dir();
+    fsutil::ensure_dir(&cache_dir).await?;
+    let kept_path = cache_dir.join(format!("tarball-url-{}.tgz", short_hash(url)));
+    let wants_new_contents =
+        *locked == LockedTarball::Unlocked && network_mode == NetworkMode::Online;
+    let earlier = if wants_new_contents {
+        None
+    } else {
+        read_if_exists(&kept_path).await?
+    };
+    let matching =
+        earlier.filter(|bytes| expected.is_none_or(|expected| expected.verify(bytes).is_ok()));
+
+    let bytes = match matching {
+        Some(bytes) => bytes,
+        None => match download_and_keep(network, url, &kept_path, expected).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let Some(IntegrityError::Mismatch { expected, actual }) = error.downcast_ref()
+                else {
+                    return Err(error.context(format!("failed to download {url}")));
+                };
+                return Ok(RemoteTarball::Changed {
+                    expected: expected.clone(),
+                    actual: actual.clone(),
+                });
+            }
         },
-        integrity,
-        &tarball_path,
-    )
-    .await
+    };
+    let integrity = store_tarball(context, &bytes)
+        .await
+        .with_context(|| format!("failed to extract {url}"))?;
+    Ok(RemoteTarball::Stored(integrity))
 }
 
 /// A git dependency, pinned to `locked_commit` or else to the commit its committish names. Hosted
@@ -192,21 +224,62 @@ async fn check_out_into(
     Ok(())
 }
 
-async fn extract(
+/// Reads the download before publishing it at `kept_path`, where another process may replace it
+/// at any time.
+async fn download_and_keep(
+    network: &Network,
+    url: &str,
+    kept_path: &Path,
+    integrity: Option<&Integrity>,
+) -> Result<Vec<u8>> {
+    let cache_dir = kept_path.parent().unwrap_or(Path::new("."));
+    let download = tempfile::NamedTempFile::new_in(cache_dir)?.into_temp_path();
+    network
+        .download(url, download.to_path_buf(), integrity)
+        .await?;
+    let bytes = tokio::fs::read(&download).await?;
+    if let Err(error) = download.persist(kept_path) {
+        debug::warning!("Not keeping the download of {url}: {error}");
+    }
+    Ok(bytes)
+}
+
+/// Extracts a tarball into the entry named by its hash. It is extracted from a private copy, as
+/// the file it was read from may have changed since.
+async fn store_tarball(context: &Context, bytes: &[u8]) -> Result<Integrity> {
+    let integrity = Integrity::sha512_of(bytes);
+    let package_dir = tarball_entry(context, &integrity);
+    if !package_dir.exists() {
+        let cache_dir = context.store_dir();
+        fsutil::ensure_dir(&cache_dir).await?;
+        let copy = tempfile::NamedTempFile::new_in(&cache_dir)?.into_temp_path();
+        tokio::fs::write(&copy, bytes).await?;
+        unzip(copy.to_path_buf(), package_dir).await?;
+    }
+    Ok(integrity)
+}
+
+/// The package in the store entry named by `integrity`.
+pub(crate) async fn stored_tarball(
     context: &Context,
     requested_name: Option<&str>,
     source: ArtifactSource,
     integrity: Integrity,
-    tarball: &Path,
 ) -> Result<ResolvedArtifact> {
-    let package_dir =
-        crate::resolved_artifact::store_entry(context, "tarball", &integrity.to_string());
-    if !package_dir.exists() {
-        unzip(tarball.to_path_buf(), package_dir.clone()).await?;
-    }
-
-    let manifest = read_manifest(&package_dir).await?;
+    let manifest = read_manifest(&tarball_entry(context, &integrity)).await?;
     artifact_from(manifest, requested_name, source, Some(integrity))
+}
+
+fn tarball_entry(context: &Context, integrity: &Integrity) -> PathBuf {
+    store_entry(context, "tarball", &integrity.to_string())
+}
+
+async fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
+    }
 }
 
 /// Names the package after its own `package.json`, falling back to what the dependent called

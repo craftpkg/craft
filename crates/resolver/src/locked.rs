@@ -22,6 +22,17 @@ pub struct LockPreferences {
     recorded: HashMap<Release, RecordedDependencies>,
     /// Every craft.lock key with its version, whatever the source.
     versions: HashMap<String, String>,
+    /// What each tarball that isn't refreshed must contain, by its [`address`].
+    tarballs: HashMap<LockedSource, LockedTarball>,
+}
+
+/// What craft.lock says about the contents of a tarball dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockedTarball {
+    /// It isn't locked, or craft.lock may not answer for it.
+    Unlocked,
+    WithoutHash,
+    Hash(Integrity),
 }
 
 /// What craft.lock says a package's dependencies resolved to, by name, as craft.lock keys.
@@ -86,7 +97,34 @@ impl LockPreferences {
             }
             preferences.pins.insert(key.clone(), pin);
         }
+        preferences.lock_tarballs(lockfile);
+        for key in refreshed {
+            if let Some(package) = lockfile.packages.get(key) {
+                preferences.unlock_tarball(&package.resolution);
+            }
+        }
         preferences
+    }
+
+    /// Accepts any contents for `source`, whichever package depends on it: they all share the one
+    /// hash craft.lock has for it.
+    pub fn unlock_tarball(&mut self, source: &LockedSource) {
+        self.tarballs.remove(&address(source));
+    }
+
+    fn lock_tarballs(&mut self, lockfile: &Lockfile) {
+        for package in lockfile.packages.values() {
+            let Some(locked) = LockedTarball::from_locked(&package.resolution) else {
+                continue;
+            };
+            let known = self
+                .tarballs
+                .entry(address(&package.resolution))
+                .or_insert(LockedTarball::WithoutHash);
+            if *known == LockedTarball::WithoutHash {
+                *known = locked;
+            }
+        }
     }
 
     /// Keys that differ only in peers record the same dependencies, so the first one stands for all.
@@ -209,6 +247,18 @@ impl LockPreferences {
         }
     }
 
+    /// What `lock_use` requires of the contents of the tarball at `source`, whose own hash is
+    /// ignored.
+    pub fn tarball(&self, lock_use: &LockUse, source: &LockedSource) -> LockedTarball {
+        if *lock_use == LockUse::Fresh {
+            return LockedTarball::Unlocked;
+        }
+        self.tarballs
+            .get(&address(source))
+            .cloned()
+            .unwrap_or(LockedTarball::Unlocked)
+    }
+
     fn preferred_commit(&self, clone_url: &str) -> Option<&str> {
         self.git_commits.get(clone_url).map(String::as_str)
     }
@@ -267,6 +317,21 @@ impl Pin {
     }
 }
 
+impl LockedTarball {
+    /// `None` for sources that aren't tarball dependencies.
+    fn from_locked(source: &LockedSource) -> Option<Self> {
+        let (LockedSource::Tarball { integrity, .. }
+        | LockedSource::LocalTarball { integrity, .. }) = source
+        else {
+            return None;
+        };
+        let hash = integrity
+            .as_deref()
+            .and_then(|integrity| Integrity::parse(integrity).ok());
+        Some(hash.map_or(Self::WithoutHash, Self::Hash))
+    }
+}
+
 impl LockedVersion {
     fn artifact(&self) -> ResolvedArtifact {
         ResolvedArtifact {
@@ -288,6 +353,17 @@ impl LockedVersion {
 /// What a locked package is regardless of the peers it was resolved with.
 pub(crate) fn release(package: &LockedPackage) -> LockedRelease<'_> {
     (&package.name, &package.version, &package.resolution)
+}
+
+/// Where a tarball dependency is, regardless of its contents.
+fn address(source: &LockedSource) -> LockedSource {
+    let mut address = source.clone();
+    if let LockedSource::Tarball { integrity, .. } | LockedSource::LocalTarball { integrity, .. } =
+        &mut address
+    {
+        *integrity = None;
+    }
+    address
 }
 
 /// The package as an install resolves it, its local paths absolute again.
@@ -534,6 +610,54 @@ mod tests {
         assert_eq!(
             preferences.git_commit(&recorded("lib@git"), url),
             Some("abc123")
+        );
+    }
+
+    fn tarball(url: &str, contents: Option<&[u8]>) -> LockedSource {
+        LockedSource::Tarball {
+            url: url.to_string(),
+            integrity: contents.map(|contents| Integrity::sha512_of(contents).to_string()),
+        }
+    }
+
+    #[test]
+    fn test_tarballs_have_one_answer_per_url() {
+        let mut lockfile = lockfile();
+        for (key, source) in [
+            ("ms@url", tarball("https://x.test/ms.tgz", None)),
+            (
+                "ms@url_x@1.0.0",
+                tarball("https://x.test/ms.tgz", Some(b"ms")),
+            ),
+            ("old@url", tarball("https://x.test/old.tgz", None)),
+            ("new@url", tarball("https://x.test/new.tgz", Some(b"new"))),
+        ] {
+            let package = LockedPackage::new("ms", "2.0.0", source);
+            lockfile.packages.insert(key.to_string(), package);
+        }
+        let refreshed = BTreeSet::from(["new@url".to_string()]);
+        let mut preferences =
+            LockPreferences::from_lockfile(&lockfile, &refreshed, Path::new("/work/app"));
+        let ms = tarball("https://x.test/ms.tgz", None);
+        let ms_hash = LockedTarball::Hash(Integrity::sha512_of(b"ms"));
+
+        for lock_use in [LockUse::Preferred, pinned("ms@url"), recorded("ms@url")] {
+            let answer = |url: &str| preferences.tarball(&lock_use, &tarball(url, None));
+
+            assert_eq!(answer("https://x.test/ms.tgz"), ms_hash);
+            assert_eq!(answer("https://x.test/old.tgz"), LockedTarball::WithoutHash);
+            assert_eq!(answer("https://x.test/new.tgz"), LockedTarball::Unlocked);
+            assert_eq!(answer("https://x.test/other.tgz"), LockedTarball::Unlocked);
+        }
+        assert_eq!(
+            preferences.tarball(&LockUse::Fresh, &ms),
+            LockedTarball::Unlocked
+        );
+
+        preferences.unlock_tarball(&tarball("https://x.test/ms.tgz", Some(b"ms")));
+        assert_eq!(
+            preferences.tarball(&recorded("ms@url"), &ms),
+            LockedTarball::Unlocked
         );
     }
 

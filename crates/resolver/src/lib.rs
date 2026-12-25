@@ -14,7 +14,7 @@ pub use graph::{
     DependencyKind, Edge, EdgeTarget, GraphImporter, NodeId, PeerDependency, ResolutionGraph,
     ResolvedNode,
 };
-pub use locked::{LockPreferences, RecordedDependencies};
+pub use locked::{LockPreferences, LockedTarball, RecordedDependencies};
 pub use npm::NpmResolver;
 pub use resolved_artifact::{ArtifactSource, ResolvedArtifact, path_segment, short_hash};
 pub use resolver::Resolver;

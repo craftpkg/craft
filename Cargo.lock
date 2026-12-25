@@ -1337,6 +1337,7 @@ dependencies = [
  "fsutil",
  "futures",
  "lockfile",
+ "network",
  "node-semver",
  "package",
  "process",

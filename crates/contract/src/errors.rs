@@ -148,6 +148,14 @@ pub enum LockfileError {
     #[error("{dependency} is not in craft.lock; run `craft install` to update it")]
     EntryLost { dependency: String },
 
+    /// `update` is the command that accepts the new contents.
+    #[error("tarball integrity mismatch: expected {expected}, got {actual}")]
+    TarballChanged {
+        expected: String,
+        actual: String,
+        update: String,
+    },
+
     #[error(
         "craft.lock has lockfileVersion {found}, but this craft reads up to {supported}; upgrade craft"
     )]
