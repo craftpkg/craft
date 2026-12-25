@@ -239,6 +239,43 @@ mod tests {
         assert!(fs::symlink_metadata(dest.join("passwd")).is_err());
     }
 
+    #[tokio::test]
+    async fn test_reads_the_size_from_a_pax_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, mut builder) = tarball_builder(dir.path());
+        let contents = contents_hiding_a_file("package/hidden.js");
+        append_pax_size(&mut builder, contents.len());
+        let header = gnu_header("package/index.js", EntryType::Regular, 1);
+        builder.append(&header, contents.as_slice()).unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+        let dest = dir.path().join("output");
+
+        unzip(source, dest.clone()).await.unwrap();
+
+        assert!(!dest.join("hidden.js").exists());
+        assert_eq!(fs::read(dest.join("index.js")).unwrap(), contents);
+    }
+
+    #[tokio::test]
+    async fn test_applies_a_pax_header_to_the_file_after_a_long_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, mut builder) = tarball_builder(dir.path());
+        let contents = contents_hiding_a_file("package/hidden.js");
+        let long_name = b"package/long.js\0";
+        append_pax_size(&mut builder, contents.len());
+        let name_header = gnu_header("././@LongLink", EntryType::GNULongName, long_name.len());
+        builder.append(&name_header, long_name.as_slice()).unwrap();
+        let header = gnu_header("package/short.js", EntryType::Regular, 1);
+        builder.append(&header, contents.as_slice()).unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+        let dest = dir.path().join("output");
+
+        unzip(source, dest.clone()).await.unwrap();
+
+        assert!(!dest.join("hidden.js").exists());
+        assert_eq!(fs::read(dest.join("long.js")).unwrap(), contents);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn test_normalizes_permissions() {
@@ -306,17 +343,10 @@ mod tests {
 
     /// Writes entry paths verbatim, since `tar::Builder` refuses the unsafe ones under test.
     fn tarball(dir: &Path, entries: &[Entry]) -> PathBuf {
-        let source = dir.join("test.tgz");
-        let mut builder = tar::Builder::new(GzEncoder::new(
-            File::create(&source).unwrap(),
-            Compression::default(),
-        ));
+        let (source, mut builder) = tarball_builder(dir);
 
         for entry in entries {
-            let mut header = tar::Header::new_gnu();
-            let name = &mut header.as_old_mut().name;
-            name[..entry.path.len()].copy_from_slice(entry.path.as_bytes());
-            header.set_entry_type(entry.kind);
+            let mut header = gnu_header(entry.path, entry.kind, 0);
             header.set_mode(entry.mode);
 
             if entry.kind == EntryType::Symlink {
@@ -333,5 +363,36 @@ mod tests {
 
         builder.into_inner().unwrap().finish().unwrap();
         source
+    }
+
+    fn tarball_builder(dir: &Path) -> (PathBuf, tar::Builder<GzEncoder<File>>) {
+        let source = dir.join("test.tgz");
+        let encoder = GzEncoder::new(File::create(&source).unwrap(), Compression::default());
+        (source, tar::Builder::new(encoder))
+    }
+
+    fn gnu_header(path: &str, kind: EntryType, size: usize) -> tar::Header {
+        let mut header = tar::Header::new_gnu();
+        header.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(size as u64);
+        header.set_cksum();
+        header
+    }
+
+    fn append_pax_size(builder: &mut tar::Builder<GzEncoder<File>>, size: usize) {
+        let size = size.to_string();
+        builder
+            .append_pax_extensions([("size", size.as_bytes())])
+            .unwrap();
+    }
+
+    /// File contents that a reader taking the file to be one byte long would go on to read as
+    /// the entry of an empty file at `path`.
+    fn contents_hiding_a_file(path: &str) -> Vec<u8> {
+        let mut contents = vec![b' '; 512];
+        contents.extend_from_slice(gnu_header(path, EntryType::Regular, 0).as_bytes());
+        contents
     }
 }
