@@ -8,6 +8,7 @@ mod packument;
 pub mod resolved_artifact;
 pub mod resolver;
 mod sources;
+mod unprovided_peers;
 
 pub use graph::{
     DependencyKind, Edge, EdgeTarget, GraphImporter, NodeId, PeerDependency, ResolutionGraph,

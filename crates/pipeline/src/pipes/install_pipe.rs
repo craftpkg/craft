@@ -11,7 +11,7 @@ use package::{
 };
 use resolver::{
     ArtifactSource, DependencyKind, Edge, EdgeTarget, GraphImporter, NodeId, PeerDependency,
-    ResolutionGraph, ResolvedArtifact, ResolvedNode, Resolver,
+    RecordedDependencies, ResolutionGraph, ResolvedArtifact, ResolvedNode, Resolver,
 };
 
 use super::peers::resolve_peers;
@@ -223,9 +223,15 @@ impl InstallPipe {
             manifest.validate_dependency_names(node_id.as_str())?;
         }
         let ancestry = [ancestry, std::slice::from_ref(&node_id)].concat();
-        let dependencies = self.resolve_dependencies(&artifact, &ancestry).await?;
+        let recorded = self
+            .resolver
+            .recorded_dependencies(&artifact)
+            .unwrap_or_default();
+        let dependencies = self
+            .resolve_dependencies(&artifact, &recorded, &ancestry)
+            .await?;
         let peers = self
-            .resolve_peer_candidates(&artifact, &dependencies, &ancestry)
+            .resolve_peer_candidates(&artifact, &dependencies, &recorded, &ancestry)
             .await?;
 
         let node = ResolvedNode {
@@ -245,6 +251,7 @@ impl InstallPipe {
         &self,
         artifact: &ResolvedArtifact,
         dependencies: &[Edge],
+        recorded: &RecordedDependencies,
         ancestry: &[NodeId],
     ) -> Result<Vec<PeerDependency>> {
         let Some(manifest) = &artifact.package else {
@@ -265,6 +272,10 @@ impl InstallPipe {
             } else {
                 let package =
                     InstallPackage::new(peer.name.clone(), Some(peer.range.clone()), false);
+                let package = match recorded.peers.get(&peer.name) {
+                    Some(key) => package.recorded(key),
+                    None => package,
+                };
                 match self.resolve_package(&package, ancestry).await {
                     Ok(node_id) => Some(node_id),
                     Err(error) if is_never_skipped(&error) => return Err(error),
@@ -329,6 +340,7 @@ impl InstallPipe {
     async fn resolve_dependencies(
         &self,
         artifact: &ResolvedArtifact,
+        recorded: &RecordedDependencies,
         ancestry: &[NodeId],
     ) -> Result<Vec<Edge>> {
         let is_link = matches!(artifact.source, ArtifactSource::Link { .. });
@@ -347,10 +359,6 @@ impl InstallPipe {
         for (name, spec) in manifest.optional_dependencies() {
             declared.insert(name, (spec, DependencyKind::Optional));
         }
-        let recorded = &self
-            .resolver
-            .recorded_dependencies(artifact)
-            .unwrap_or_default();
         let base_dir = &dependency_base_dir(artifact, &self.context);
         debug::info!(
             "Resolving dependencies for {}: {:?}",

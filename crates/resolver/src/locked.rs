@@ -7,6 +7,7 @@ use node_semver::Version;
 use package::{LockUse, PlatformConstraints, VersionRequirement};
 
 use crate::git::GitSpec;
+use crate::unprovided_peers::unprovided_peers;
 use crate::{ArtifactSource, NodeId, ResolvedArtifact};
 
 /// What `craft.lock` already decided, consulted before the registry or a git remote so an
@@ -28,12 +29,16 @@ pub struct LockPreferences {
 pub struct RecordedDependencies {
     /// Optional ones included.
     pub dependencies: BTreeMap<String, String>,
+    /// Only those that nobody provided, which the package brought itself.
     pub peers: BTreeMap<String, String>,
 }
 
 /// A package at one version and source, regardless of its peers. The id alone lacks the version of
 /// a local folder.
 type Release = (NodeId, String);
+
+/// A [`Release`] as craft.lock spells it: name, version and source.
+pub(crate) type LockedRelease<'l> = (&'l str, &'l str, &'l LockedSource);
 
 #[derive(Debug)]
 enum Pin {
@@ -61,12 +66,14 @@ impl LockPreferences {
             .map(release)
             .collect();
 
+        let unprovided_peers = unprovided_peers(lockfile);
         let mut preferences = Self::default();
         for (key, package) in &lockfile.packages {
             preferences.keys.insert(key.clone());
             let is_refreshed = refreshed_releases.contains(&release(package));
             if !is_refreshed {
-                preferences.record(package, root);
+                let peers = unprovided_peers.get(&release(package));
+                preferences.record(package, peers, root);
             }
             let Some(pin) = Pin::from_locked(package) else {
                 continue;
@@ -80,7 +87,12 @@ impl LockPreferences {
     }
 
     /// Keys that differ only in peers record the same dependencies, so the first one stands for all.
-    fn record(&mut self, package: &LockedPackage, root: &Path) {
+    fn record(
+        &mut self,
+        package: &LockedPackage,
+        peers: Option<&BTreeMap<&str, &str>>,
+        root: &Path,
+    ) {
         let artifact = locked_artifact(package, root);
         self.recorded
             .entry((artifact.node_id(), artifact.version))
@@ -91,7 +103,11 @@ impl LockPreferences {
                     .chain(&package.optional_dependencies)
                     .map(|(name, key)| (name.clone(), key.clone()))
                     .collect(),
-                peers: BTreeMap::new(),
+                peers: peers
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, key)| (name.to_string(), key.to_string()))
+                    .collect(),
             });
     }
 
@@ -239,7 +255,7 @@ impl LockedVersion {
 }
 
 /// What a locked package is regardless of the peers it was resolved with.
-fn release(package: &LockedPackage) -> (&str, &str, &LockedSource) {
+pub(crate) fn release(package: &LockedPackage) -> LockedRelease<'_> {
     (&package.name, &package.version, &package.resolution)
 }
 
@@ -473,10 +489,19 @@ mod tests {
             version(&preferences, &pinned("react@19.2.0"), ">=18"),
             Some("19.2.0".to_string())
         );
+        // What keeps the other members of a workspace in place while one is updated.
+        assert_eq!(
+            version(&preferences, &recorded("react@19.2.0"), ">=18"),
+            Some("19.2.0".to_string())
+        );
         let url = "git+https://github.com/o/lib.git";
         assert_eq!(preferences.git_commit(&LockUse::Preferred, url), None);
         assert_eq!(
             preferences.git_commit(&pinned("lib@git"), url),
+            Some("abc123")
+        );
+        assert_eq!(
+            preferences.git_commit(&recorded("lib@git"), url),
             Some("abc123")
         );
     }

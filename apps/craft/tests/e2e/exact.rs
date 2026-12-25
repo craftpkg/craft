@@ -199,6 +199,53 @@ fn an_install_marked_current_by_an_older_craft_is_laid_out_again() {
         .stdout("Already up to date\n");
 }
 
+#[test]
+fn a_peer_nobody_provides_stays_on_its_locked_version() {
+    let registry = MockRegistry::start();
+    publish_plugin(&registry);
+    let project = Project::new(&registry, json!({ "dependencies": { "plugin": "^1.0.0" } }));
+    project.craft().arg("install").assert().success();
+    registry
+        .publish(PackageFixture::new("core", "1.1.0"))
+        .publish(PackageFixture::new("other", "1.0.0").dependency("core", "1.1.0"));
+
+    project.craft().args(["add", "other"]).assert().success();
+    assert_eq!(peer_of(&project, "plugin", "core"), "1.0.0");
+    project.craft().arg("ci").assert().success();
+
+    assert_eq!(peer_of(&project, "plugin", "core"), "1.0.0");
+    assert_eq!(peer_of(&project, "other", "core"), "1.1.0");
+}
+
+#[test]
+fn members_keep_their_own_version_of_a_peer() {
+    let registry = MockRegistry::start();
+    publish_plugin(&registry);
+    let project = Project::workspace(
+        &registry,
+        json!({ "name": "repo", "workspaces": ["packages/*"] }),
+        &[
+            (
+                "packages/a",
+                json!({ "name": "a", "dependencies": { "plugin": "^1.0.0" } }),
+            ),
+            ("packages/b", json!({ "name": "b" })),
+        ],
+    );
+    project.craft().arg("install").assert().success();
+    registry.publish(PackageFixture::new("core", "1.1.0"));
+    project
+        .craft_in("packages/b")
+        .args(["add", "plugin", "core@1.1.0"])
+        .assert()
+        .success();
+
+    project.craft().arg("ci").assert().success();
+
+    assert_eq!(peer_in(&project, "packages/a", "plugin", "core"), "1.0.0");
+    assert_eq!(peer_in(&project, "packages/b", "plugin", "core"), "1.1.0");
+}
+
 /// `a` with `ms` 2.0.0, the only one published.
 fn project_with_a(registry: &MockRegistry) -> Project {
     registry
@@ -219,18 +266,41 @@ fn drifting_project(registry: &MockRegistry) -> Project {
     project
 }
 
+/// `plugin`, whose peer `core` has only 1.0.0 published.
+fn publish_plugin(registry: &MockRegistry) {
+    registry
+        .publish(PackageFixture::new("core", "1.0.0"))
+        .publish(PackageFixture::new("plugin", "1.0.0").peer_dependency("core", "^1.0.0"));
+}
+
 /// The version of `ms` that `package`, a dependency of the project, loads.
 fn ms_of(project: &Project, package: &str) -> String {
-    let manifest = real_path(project, package)
-        .with_file_name("ms")
+    peer_of(project, package, "ms")
+}
+
+/// The version of `peer` that `package`, a dependency of the project, loads.
+fn peer_of(project: &Project, package: &str, peer: &str) -> String {
+    peer_in(project, ".", package, peer)
+}
+
+/// [`peer_of`] for a dependency of the member in `dir`.
+fn peer_in(project: &Project, dir: &str, package: &str, peer: &str) -> String {
+    let manifest = real_path_in(project, dir, package)
+        .with_file_name(peer)
         .join("package.json");
-    let content = std::fs::read_to_string(manifest).expect("read package.json of ms");
+    let content = std::fs::read_to_string(manifest)
+        .unwrap_or_else(|error| panic!("read package.json of {peer}: {error}"));
     let manifest: Value = serde_json::from_str(&content).expect("package.json is valid JSON");
     manifest["version"].as_str().expect("version").to_string()
 }
 
 fn real_path(project: &Project, package: &str) -> std::path::PathBuf {
-    std::fs::canonicalize(project.path().join("node_modules").join(package))
+    real_path_in(project, ".", package)
+}
+
+fn real_path_in(project: &Project, dir: &str, package: &str) -> std::path::PathBuf {
+    let link = project.path().join(dir).join("node_modules").join(package);
+    std::fs::canonicalize(link)
         .unwrap_or_else(|error| panic!("{package} is not installed: {error}"))
 }
 
