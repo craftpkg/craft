@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use testkit::{MockRegistry, PackageFixture};
 
 use crate::common::{Project, block_on};
+use crate::random_trees::assert_matches_lockfile;
 
 #[test]
 fn deeper_dependencies_stay_on_their_locked_version() {
@@ -211,7 +212,12 @@ fn a_peer_nobody_provides_stays_on_its_locked_version() {
 
     project.craft().args(["add", "other"]).assert().success();
     assert_eq!(peer_of(&project, "plugin", "core"), "1.0.0");
-    project.craft().arg("ci").assert().success();
+    project
+        .craft()
+        .arg("ci")
+        .assert()
+        .success()
+        .stderr(contains("several versions").not());
 
     assert_eq!(peer_of(&project, "plugin", "core"), "1.0.0");
     assert_eq!(peer_of(&project, "other", "core"), "1.1.0");
@@ -244,6 +250,89 @@ fn members_keep_their_own_version_of_a_peer() {
 
     assert_eq!(peer_in(&project, "packages/a", "plugin", "core"), "1.0.0");
     assert_eq!(peer_in(&project, "packages/b", "plugin", "core"), "1.1.0");
+}
+
+#[test]
+fn frozen_installs_warn_about_several_versions_of_a_peer() {
+    // The version b provided, whether a also has `other` with core 1.1.0, and what `craft ci` picks.
+    for (removed, has_other, chosen) in [
+        ("1.1.0", false, "1.1.0"),
+        ("2.0.0", false, "1.0.0"),
+        ("2.0.0", true, "1.0.0"),
+    ] {
+        let registry = MockRegistry::start();
+        let project = project_with_two_unprovided_peers(&registry, removed, has_other);
+
+        project.craft().arg("ci").assert().success().stderr(
+            contains(format!(
+                "warning: craft.lock has several versions of peer core for plugin@1.0.0: \
+                 1.0.0, {removed}; installing {chosen} for all, run `craft install` to update it\n"
+            ))
+            .count(1),
+        );
+        for member in ["packages/a", "packages/b"] {
+            assert_eq!(peer_in(&project, member, "plugin", "core"), chosen);
+        }
+
+        assert_install_settles_the_lockfile(&project);
+    }
+}
+
+#[test]
+fn an_install_settles_the_peers_left_by_a_remove() {
+    let registry = MockRegistry::start();
+    let project = project_with_two_unprovided_peers(&registry, "1.1.0", false);
+
+    assert_install_settles_the_lockfile(&project);
+}
+
+/// `craft install` leaves one version of the peer, which `craft ci` then installs silently.
+fn assert_install_settles_the_lockfile(project: &Project) {
+    for command in ["install", "ci"] {
+        project
+            .craft()
+            .arg(command)
+            .assert()
+            .success()
+            .stderr(contains("several versions").not());
+
+        assert_eq!(assert_matches_lockfile(project), Ok(()), "craft {command}");
+    }
+}
+
+/// Two members with `plugin`: `a` was locked with core 1.0.0, and `b` with `removed`, which it
+/// provided itself until `craft remove`.
+fn project_with_two_unprovided_peers(
+    registry: &MockRegistry,
+    removed: &str,
+    has_other: bool,
+) -> Project {
+    publish_plugin(registry);
+    let project = Project::workspace(
+        registry,
+        json!({ "name": "repo", "workspaces": ["packages/*"] }),
+        &[
+            (
+                "packages/a",
+                json!({ "name": "a", "dependencies": { "plugin": "^1.0.0" } }),
+            ),
+            ("packages/b", json!({ "name": "b" })),
+        ],
+    );
+    let craft_in = |dir: &str, args: &[&str]| {
+        project.craft_in(dir).args(args).assert().success();
+    };
+    craft_in(".", &["install"]);
+    registry
+        .publish(PackageFixture::new("core", "1.1.0"))
+        .publish(PackageFixture::new("core", "2.0.0"))
+        .publish(PackageFixture::new("other", "1.0.0").dependency("core", "1.1.0"));
+    if has_other {
+        craft_in("packages/a", &["add", "other"]);
+    }
+    craft_in("packages/b", &["add", "plugin", &format!("core@{removed}")]);
+    craft_in("packages/b", &["remove", "core"]);
+    project
 }
 
 /// `a` with `ms` 2.0.0, the only one published.

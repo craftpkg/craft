@@ -273,7 +273,7 @@ impl InstallPipe {
                 let package =
                     InstallPackage::new(peer.name.clone(), Some(peer.range.clone()), false);
                 let package = match recorded.peers.get(&peer.name) {
-                    Some(key) => package.recorded(key),
+                    Some(keys) => self.resolver.with_recorded_peer(package, keys),
                     None => package,
                 };
                 match self.resolve_package(&package, ancestry).await {
@@ -301,6 +301,30 @@ impl InstallPipe {
             .collect()
             .await;
         all_resolved(peers)
+    }
+
+    fn warn_about_conflicting_peers(&self, nodes: &BTreeMap<NodeId, ResolvedNode>) {
+        for node in nodes.values() {
+            for peer in &node.peers {
+                let artifact = &node.artifact;
+                let versions = self
+                    .resolver
+                    .conflicting_peer_versions(artifact, &peer.name);
+                let installed = peer.candidate.as_ref().and_then(|id| nodes.get(id));
+                let Some(installed) = installed.filter(|_| !versions.is_empty()) else {
+                    continue;
+                };
+                self.context.reporter.warn(format!(
+                    "craft.lock has several versions of peer {} for {}@{}: {}; installing {} for \
+                     all, run `craft install` to update it",
+                    peer.name,
+                    artifact.name,
+                    artifact.version,
+                    versions.join(", "),
+                    installed.artifact.version
+                ));
+            }
+        }
     }
 
     async fn record(&self, node_id: NodeId, node: ResolvedNode) {
@@ -437,6 +461,7 @@ impl Pipeline<ResolutionGraph> for InstallPipe {
 
         let edges = all_resolved(results)?;
         let nodes = self.nodes.lock().await.clone();
+        self.warn_about_conflicting_peers(&nodes);
         let mut dependencies: HashMap<String, Vec<Edge>> = HashMap::new();
         for (importer_id, mut edge) in edges.into_iter().flatten() {
             name_bare_location(&mut edge, &nodes);

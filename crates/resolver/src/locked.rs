@@ -4,7 +4,7 @@ use std::path::Path;
 use lockfile::{LockedPackage, LockedSource, Lockfile};
 use network::Integrity;
 use node_semver::Version;
-use package::{LockUse, PlatformConstraints, VersionRequirement};
+use package::{DependencySpec, LockUse, PlatformConstraints, VersionRequirement};
 
 use crate::git::GitSpec;
 use crate::unprovided_peers::unprovided_peers;
@@ -20,17 +20,18 @@ pub struct LockPreferences {
     pins: HashMap<String, Pin>,
     /// What each locked package that isn't refreshed resolved its own dependencies to.
     recorded: HashMap<Release, RecordedDependencies>,
-    /// Every craft.lock key, whatever the source.
-    keys: HashSet<String>,
+    /// Every craft.lock key with its version, whatever the source.
+    versions: HashMap<String, String>,
 }
 
-/// What craft.lock says a package's dependencies resolved to: name → craft.lock key.
+/// What craft.lock says a package's dependencies resolved to, by name, as craft.lock keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecordedDependencies {
     /// Optional ones included.
     pub dependencies: BTreeMap<String, String>,
-    /// Only those that nobody provided, which the package brought itself.
-    pub peers: BTreeMap<String, String>,
+    /// Only those that nobody provided, which the package brought itself. Usually one key each;
+    /// otherwise the highest version first, after keys without an entry.
+    pub peers: BTreeMap<String, Vec<String>>,
 }
 
 /// A package at one version and source, regardless of its peers. The id alone lacks the version of
@@ -69,7 +70,9 @@ impl LockPreferences {
         let unprovided_peers = unprovided_peers(lockfile);
         let mut preferences = Self::default();
         for (key, package) in &lockfile.packages {
-            preferences.keys.insert(key.clone());
+            preferences
+                .versions
+                .insert(key.clone(), package.version.clone());
             let is_refreshed = refreshed_releases.contains(&release(package));
             if !is_refreshed {
                 let peers = unprovided_peers.get(&release(package));
@@ -90,7 +93,7 @@ impl LockPreferences {
     fn record(
         &mut self,
         package: &LockedPackage,
-        peers: Option<&BTreeMap<&str, &str>>,
+        peers: Option<&BTreeMap<&str, Vec<&str>>>,
         root: &Path,
     ) {
         let artifact = locked_artifact(package, root);
@@ -106,7 +109,10 @@ impl LockPreferences {
                 peers: peers
                     .into_iter()
                     .flatten()
-                    .map(|(name, key)| (name.to_string(), key.to_string()))
+                    .map(|(name, keys)| {
+                        let keys = keys.iter().map(ToString::to_string).collect();
+                        (name.to_string(), keys)
+                    })
                     .collect(),
             });
     }
@@ -140,7 +146,32 @@ impl LockPreferences {
     /// Whether `lock_use` names a recorded package that has no entry of its own, as after merging
     /// craft.lock by hand.
     pub fn has_lost(&self, lock_use: &LockUse) -> bool {
-        matches!(lock_use, LockUse::Recorded(key) if !self.keys.contains(key))
+        matches!(lock_use, LockUse::Recorded(key) if !self.versions.contains_key(key))
+    }
+
+    /// The distinct versions of the packages under `keys`, which are in descending order, lowest
+    /// first.
+    pub fn versions_of(&self, keys: &[String]) -> Vec<&str> {
+        let ascending = keys.iter().rev();
+        let mut versions: Vec<&str> = ascending
+            .filter_map(|key| self.versions.get(key))
+            .map(String::as_str)
+            .collect();
+        versions.dedup();
+        versions
+    }
+
+    /// Whether the locked package under `key` is what `spec` asks for.
+    pub fn fits(&self, key: &str, spec: &DependencySpec) -> bool {
+        match spec {
+            DependencySpec::Registry { name, requirement }
+            | DependencySpec::Alias {
+                name, requirement, ..
+            } => self.recorded_version(key, name, requirement).is_some(),
+            DependencySpec::Git { url, .. } => GitSpec::parse(url)
+                .is_some_and(|git| self.pinned_commit(key, &git.clone_url).is_some()),
+            _ => false,
+        }
     }
 
     /// The locked version `lock_use` allows for a registry request.

@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lockfile::{Importer, LOCAL_LINK_PREFIX, LockedPackage, Lockfile};
@@ -6,15 +7,17 @@ use node_semver::Version;
 use crate::locked::{LockedRelease, release};
 
 /// The peers each locked package had to bring itself, because neither the package that depends on
-/// it nor the importer above provided them: peer name → craft.lock key.
+/// it nor the importer above provided them: peer name → craft.lock keys. An install gives a release
+/// one, but `craft remove` can leave several, as it doesn't resolve again. The highest version comes
+/// first, after keys without an entry, which a frozen install has to report.
 ///
 /// A peer that is brought along is installed beside the package that needs it, so its own peers
 /// are looked for in the same place.
 pub(crate) fn unprovided_peers(
     lockfile: &Lockfile,
-) -> HashMap<LockedRelease<'_>, BTreeMap<&str, &str>> {
+) -> HashMap<LockedRelease<'_>, BTreeMap<&str, Vec<&str>>> {
     let mut importers = ImporterProvisions::new(lockfile);
-    let mut unprovided: HashMap<_, BTreeMap<&str, &str>> = HashMap::new();
+    let mut unprovided: HashMap<_, BTreeMap<&str, Vec<&str>>> = HashMap::new();
     let scopes = lockfile
         .importers
         .values()
@@ -39,16 +42,31 @@ pub(crate) fn unprovided_peers(
                     continue;
                 }
                 pending.push(peer);
-                unprovided
-                    .entry(release(package))
-                    .or_default()
-                    .entry(name)
-                    .and_modify(|known| *known = preferred(lockfile, known, peer))
-                    .or_insert(peer);
+                let peers = unprovided.entry(release(package)).or_default();
+                let keys = peers.entry(name).or_default();
+                if !keys.contains(&peer.as_str()) {
+                    keys.push(peer);
+                }
             }
         }
     }
+    for keys in unprovided.values_mut().flat_map(BTreeMap::values_mut) {
+        keys.sort_by_cached_key(|key| Reverse(rank(lockfile, key)));
+    }
     unprovided
+}
+
+/// Whether some package has several versions of a peer it brought itself. An install gives it one,
+/// so it can't match such a lockfile.
+pub fn has_conflicting_peers(lockfile: &Lockfile) -> bool {
+    unprovided_peers(lockfile)
+        .values()
+        .flat_map(BTreeMap::values)
+        .any(|keys| {
+            let packages = keys.iter().filter_map(|key| lockfile.packages.get(*key));
+            let versions: HashSet<_> = packages.map(|package| &package.version).collect();
+            versions.len() > 1
+        })
 }
 
 /// One `node_modules` directory: an importer's, or the one a package shares with what it needs.
@@ -127,19 +145,11 @@ impl<'l> ImporterProvisions<'l> {
     }
 }
 
-/// The higher version. A key without an entry wins, so that a frozen install reports it instead of
-/// settling for another version.
-fn preferred<'l>(lockfile: &Lockfile, first: &'l str, second: &'l str) -> &'l str {
-    let rank = |key: &str| {
-        let package = lockfile.packages.get(key);
-        let version = package.and_then(|package| Version::parse(&package.version).ok());
-        (package.is_none(), version)
-    };
-    if rank(second) > rank(first) {
-        second
-    } else {
-        first
-    }
+/// Orders keys by version, those without an entry above all others.
+fn rank<'l>(lockfile: &Lockfile, key: &'l str) -> (bool, Option<Version>, &'l str) {
+    let package = lockfile.packages.get(key);
+    let version = package.and_then(|package| Version::parse(&package.version).ok());
+    (package.is_none(), version, key)
 }
 
 #[cfg(test)]
@@ -190,12 +200,12 @@ mod tests {
         })
     }
 
-    /// The key of the peer `name` that `package`, a craft.lock key, brings along.
-    fn brought<'l>(lockfile: &'l Lockfile, package: &str, name: &str) -> Option<&'l str> {
+    /// The keys of the peer `name` that `package`, a craft.lock key, brings along.
+    fn brought<'l>(lockfile: &'l Lockfile, package: &str, name: &str) -> Vec<&'l str> {
         unprovided_peers(lockfile)
-            .get(&release(&lockfile.packages[package]))?
-            .get(name)
-            .copied()
+            .get(&release(&lockfile.packages[package]))
+            .and_then(|peers| peers.get(name).cloned())
+            .unwrap_or_default()
     }
 
     #[test]
@@ -216,9 +226,9 @@ mod tests {
 
         assert_eq!(
             brought(&lockfile, "plugin@1.0.0_core@1.0.0", "core"),
-            Some("core@1.0.0")
+            ["core@1.0.0"]
         );
-        assert_eq!(brought(&lockfile, "host@1.0.0", "core"), Some("core@1.1.0"));
+        assert_eq!(brought(&lockfile, "host@1.0.0", "core"), ["core@1.1.0"]);
     }
 
     #[test]
@@ -234,10 +244,10 @@ mod tests {
         let provides: &[&str] = &["a@1.0.0_core@1.1.0", "core@1.1.0"];
         let both = lockfile(&[("x", &["a@1.0.0_core@1.0.0"]), ("y", provides)], packages);
         let plugin = "plugin@1.0.0_core@1.0.0";
-        assert_eq!(brought(&both, plugin, "core"), Some("core@1.0.0"));
+        assert_eq!(brought(&both, plugin, "core"), ["core@1.0.0"]);
 
         let provided = lockfile(&[("y", provides)], packages);
-        assert_eq!(brought(&provided, plugin, "core"), None);
+        assert!(brought(&provided, plugin, "core").is_empty());
     }
 
     #[test]
@@ -256,12 +266,12 @@ mod tests {
 
         assert_eq!(
             brought(&lockfile, "plugin@1.0.0", "view"),
-            Some("view@1.0.0_base@1.1.0")
+            ["view@1.0.0_base@1.1.0"]
         );
-        assert_eq!(brought(&lockfile, "view@1.0.0_base@1.1.0", "base"), None);
+        assert!(brought(&lockfile, "view@1.0.0_base@1.1.0", "base").is_empty());
         assert_eq!(
             brought(&lockfile, "core@1.0.0_base@1.0.0", "base"),
-            Some("base@1.0.0")
+            ["base@1.0.0"]
         );
     }
 
@@ -276,11 +286,11 @@ mod tests {
             .peer_dependencies =
             BTreeMap::from([("core".to_string(), "workspace:packages/core".to_string())]);
 
-        assert_eq!(brought(&lockfile, "plugin@1.0.0", "core"), None);
+        assert!(brought(&lockfile, "plugin@1.0.0", "core").is_empty());
     }
 
     #[test]
-    fn test_prefers_the_highest_version_unless_one_has_no_entry() {
+    fn test_keeps_every_key_with_the_highest_version_first_after_lost_ones() {
         let importers: &[(&str, &[&str])] = &[
             ("x", &["plugin@1.0.0_core@1.9.0"]),
             ("y", &["plugin@1.0.0_core@1.10.0"]),
@@ -295,9 +305,18 @@ mod tests {
             ],
         );
         let plugin = "plugin@1.0.0_core@1.9.0";
-        assert_eq!(brought(&lockfile, plugin, "core"), Some("core@1.10.0"));
+        assert_eq!(
+            brought(&lockfile, plugin, "core"),
+            ["core@1.10.0", "core@1.9.0"]
+        );
+
+        assert!(has_conflicting_peers(&lockfile));
 
         lockfile.packages.remove("core@1.9.0");
-        assert_eq!(brought(&lockfile, plugin, "core"), Some("core@1.9.0"));
+        assert_eq!(
+            brought(&lockfile, plugin, "core"),
+            ["core@1.9.0", "core@1.10.0"]
+        );
+        assert!(!has_conflicting_peers(&lockfile));
     }
 }

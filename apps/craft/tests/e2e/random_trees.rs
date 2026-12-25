@@ -51,8 +51,12 @@ fn check_seed(seed: u64) -> Result<(), String> {
     let locked = project.read_file("craft.lock");
     for command in ["ci", "install"] {
         remove_node_modules(&project, importers);
-        run(&project, ".", &[command])?;
+        let stderr = run(&project, ".", &[command])?;
 
+        // Only `craft remove` leaves several.
+        if stderr.contains("several versions of peer") {
+            return Err(format!("craft {command} warned: {stderr}"));
+        }
         if project.read_file("craft.lock") != locked {
             return Err(format!("craft {command} changed craft.lock"));
         }
@@ -109,16 +113,16 @@ fn publish_all(registry: &MockRegistry, version: &str, random: &mut Random) {
     }
 }
 
-fn run(project: &Project, dir: &str, args: &[&str]) -> Result<(), String> {
+fn run(project: &Project, dir: &str, args: &[&str]) -> Result<String, String> {
     let output = project
         .craft_in(dir)
         .args(args)
         .output()
         .expect("craft runs");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if output.status.success() {
-        return Ok(());
+        return Ok(stderr);
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
     Err(format!("craft {} failed: {stderr}", args.join(" ")))
 }
 
@@ -133,7 +137,7 @@ fn remove_node_modules(project: &Project, importers: &[&str]) {
 
 /// Follows every package in craft.lock on disk, from each importer down, and compares its name,
 /// its version and which packages are linked beside it.
-fn assert_matches_lockfile(project: &Project) -> Result<(), String> {
+pub fn assert_matches_lockfile(project: &Project) -> Result<(), String> {
     let lock: Value =
         serde_json::from_str(&project.read_file("craft.lock")).expect("craft.lock is valid JSON");
     let mut pending: Vec<(PathBuf, String)> = Vec::new();

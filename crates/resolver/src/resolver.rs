@@ -8,7 +8,7 @@ use anyhow::{Context as _, anyhow};
 use contract::{Context, LockfileError, Result, SpecError};
 use lockfile::Lockfile;
 use network::Network;
-use package::{DependencySpec, InstallPackage};
+use package::{DependencySpec, InstallPackage, LockUse};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,6 +58,41 @@ impl Resolver {
         artifact: &ResolvedArtifact,
     ) -> Option<RecordedDependencies> {
         self.locked.recorded_dependencies(artifact).cloned()
+    }
+
+    /// `package`, a peer nobody provides, asking for the first of the recorded `keys` that fits it.
+    /// A frozen install asks for one without an entry first, which then fails.
+    pub fn with_recorded_peer(&self, package: InstallPackage, keys: &[String]) -> InstallPackage {
+        let Ok(spec) = DependencySpec::parse(&package.name, package.version.as_deref()) else {
+            return package;
+        };
+        let answers = |key: &&String| {
+            let is_lost = self.locked.has_lost(&LockUse::Recorded(key.to_string()));
+            let is_reported = self.is_frozen && is_lost;
+            is_reported || self.locked.fits(key, &spec)
+        };
+        match keys.iter().find(answers) {
+            Some(key) => package.recorded(key),
+            None => package,
+        }
+    }
+
+    /// The versions craft.lock has for a peer that `artifact` brings itself, lowest first, when a
+    /// frozen install finds several: it installs one for all and can't correct craft.lock.
+    pub fn conflicting_peer_versions(&self, artifact: &ResolvedArtifact, peer: &str) -> Vec<&str> {
+        if !self.is_frozen {
+            return Vec::new();
+        }
+        let recorded = self.locked.recorded_dependencies(artifact);
+        let versions = recorded
+            .and_then(|recorded| recorded.peers.get(peer))
+            .map(|keys| self.locked.versions_of(keys))
+            .unwrap_or_default();
+        if versions.len() > 1 {
+            versions
+        } else {
+            Vec::new()
+        }
     }
 
     /// Resolves registry specs against craft.lock, then the registry; local and URL specs are copied or

@@ -19,3 +19,4 @@ pub use npm::NpmResolver;
 pub use resolved_artifact::{ArtifactSource, ResolvedArtifact, path_segment, short_hash};
 pub use resolver::Resolver;
 pub use sources::resolve_path;
+pub use unprovided_peers::has_conflicting_peers;
