@@ -12,6 +12,7 @@ mod names;
 mod peers;
 mod platforms;
 mod prune;
+mod random_trees;
 mod registry;
 mod remove;
 mod run;
