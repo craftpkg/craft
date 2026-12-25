@@ -428,33 +428,47 @@ fn decode_path(url: &str) -> String {
 /// Answers one GET per connection and closes it, so clients never hold idle keep-alive
 /// connections open against the registry.
 fn serve(stream: TcpStream, tls: Option<Arc<rustls::ServerConfig>>, state: &Mutex<RegistryState>) {
-    {
-        let mut state = lock(state);
-        state.in_flight += 1;
-        state.max_in_flight = state.max_in_flight.max(state.in_flight);
-    }
+    let in_flight = InFlight::start(state);
     match tls {
         Some(config) => {
             if let Ok(connection) = rustls::ServerConnection::new(config) {
                 let mut stream = rustls::StreamOwned::new(connection, stream);
-                answer(&mut stream, state);
+                answer(&mut stream, state, in_flight);
                 stream.conn.send_close_notify();
                 let _ = stream.flush();
             }
         }
         None => {
             let mut stream = stream;
-            answer(&mut stream, state);
+            answer(&mut stream, state, in_flight);
         }
     }
-    lock(state).in_flight -= 1;
+}
+
+/// Counts a request as in flight until dropped.
+struct InFlight<'a>(&'a Mutex<RegistryState>);
+
+impl<'a> InFlight<'a> {
+    fn start(state: &'a Mutex<RegistryState>) -> Self {
+        let mut locked = lock(state);
+        locked.in_flight += 1;
+        locked.max_in_flight = locked.max_in_flight.max(locked.in_flight);
+        drop(locked);
+        Self(state)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        lock(self.0).in_flight -= 1;
+    }
 }
 
 /// A short pause before answering, so requests that arrive together overlap and concurrency
 /// limits become observable.
 const RESPONSE_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
 
-fn answer<S: Read + Write>(stream: &mut S, state: &Mutex<RegistryState>) {
+fn answer<S: Read + Write>(stream: &mut S, state: &Mutex<RegistryState>, in_flight: InFlight<'_>) {
     std::thread::sleep(RESPONSE_DELAY);
     let mut reader = BufReader::new(&mut *stream);
     let mut request_line = String::new();
@@ -521,6 +535,8 @@ fn answer<S: Read + Write>(stream: &mut S, state: &Mutex<RegistryState>) {
         response.body.len()
     );
 
+    // A client may send its next request as soon as it has read this response.
+    drop(in_flight);
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(&response.body);
     let _ = stream.flush();
