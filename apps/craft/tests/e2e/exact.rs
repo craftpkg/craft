@@ -517,12 +517,10 @@ fn a_tarball_hash_that_cannot_be_read_is_refused() {
         project.write_file("craft.lock", &lock.to_string());
 
         for command in ["ci", "install"] {
-            project
-                .craft()
-                .arg(command)
-                .assert()
-                .failure()
-                .stderr(contains("unsupported or malformed integrity: md5-abc"));
+            project.craft().arg(command).assert().failure().stderr(
+                contains("unsupported or malformed integrity: md5-abc")
+                    .and(contains("run `craft update ms`\n")),
+            );
         }
 
         project.craft().args(["update", "ms"]).assert().success();
@@ -587,6 +585,126 @@ fn a_changed_tarball_of_a_member_names_where_to_update() {
             .success();
         project.craft().arg("ci").assert().success();
     }
+}
+
+#[test]
+fn the_hints_lead_out_of_changed_tarballs_in_two_members() {
+    let registry = MockRegistry::start();
+    publish_tarballs(&registry, "original");
+    let project = workspace_with(
+        &registry,
+        json!({ "ms": registry.tarball_url("ms", "2.0.0") }),
+        json!({ "foo": registry.tarball_url("foo", "1.0.0") }),
+    );
+    publish_tarballs(&registry, "changed");
+    remove_installed_files(&project);
+
+    let followed = follow_hints(&project, "ci");
+
+    assert_eq!(
+        followed,
+        ["update ms in packages/x", "update in packages/x"]
+    );
+    project.craft().arg("ci").assert().success();
+    for (dir, name) in [("packages/x", "ms"), ("packages/y", "foo")] {
+        assert_eq!(project.require_from(dir, name), Ok(json!("changed")));
+    }
+}
+
+#[test]
+fn the_hint_leads_out_of_a_changed_tarball_that_another_member_locked() {
+    let registry = MockRegistry::start();
+    let url = registry.tarball_url("ms", "2.0.0");
+    publish_tarballs(&registry, "original");
+    registry
+        .publish(PackageFixture::new("a", "1.0.0").dependency("ms", &url))
+        .publish(PackageFixture::new("b", "1.0.0").dependency("ms", &url));
+    let project = workspace_with(&registry, json!({}), json!({ "a": "^1.0.0" }));
+    publish_tarballs(&registry, "changed");
+    remove_installed_files(&project);
+    let x = json!({ "name": "x", "dependencies": { "b": "^1.0.0" } });
+    project.write_file("packages/x/package.json", &x.to_string());
+
+    let followed = follow_hints(&project, "install");
+
+    assert_eq!(followed, ["update in packages/x"]);
+    project.craft().arg("ci").assert().success();
+}
+
+#[test]
+fn updating_one_changed_tarball_does_not_accept_another() {
+    let registry = MockRegistry::start();
+    publish_tarballs(&registry, "original");
+    let (ms, foo) = (
+        registry.tarball_url("ms", "2.0.0"),
+        registry.tarball_url("foo", "1.0.0"),
+    );
+    let project = Project::new(
+        &registry,
+        json!({ "dependencies": { "ms": ms, "foo": foo } }),
+    );
+    project.craft().arg("install").assert().success();
+    let lockfile = project.read_file("craft.lock");
+    publish_tarballs(&registry, "changed");
+    remove_installed_files(&project);
+
+    project
+        .craft()
+        .args(["update", "ms"])
+        .assert()
+        .failure()
+        .stderr(
+            contains(format!("failed to install foo@{foo}"))
+                .and(contains("if you expected that, run `craft update`\n")),
+        );
+    assert_eq!(project.read_file("craft.lock"), lockfile);
+
+    project
+        .craft()
+        .arg("update")
+        .assert()
+        .success()
+        .stdout(contains(format!(
+            "new contents: foo ({foo})\nnew contents: ms ({ms})\n"
+        )));
+    project.craft().arg("ci").assert().success();
+}
+
+#[test]
+fn updating_a_member_accepts_only_the_contents_of_other_members_tarballs() {
+    let registry = MockRegistry::start();
+    let foo = registry.tarball_url("foo", "1.0.0");
+    publish_tarballs(&registry, "original");
+    registry.publish(PackageFixture::new("lib", "1.0.0"));
+    let project = workspace_with(
+        &registry,
+        json!({ "lib": "^1.0.0" }),
+        json!({ "lib": "^1.0.0", "foo": foo }),
+    );
+    publish_tarballs(&registry, "changed");
+    registry.publish(PackageFixture::new("lib", "1.1.0"));
+
+    project
+        .craft_in("packages/x")
+        .arg("update")
+        .assert()
+        .success()
+        .stdout(contains(format!("new contents: foo ({foo})\n")));
+
+    let lib_of =
+        |dir: &str| project.require_from(dir, "lib").expect("lib loads")["version"].clone();
+    assert_eq!(lib_of("packages/x"), "1.1.0");
+    assert_eq!(lib_of("packages/y"), "1.0.0");
+    assert_eq!(
+        project.require_from("packages/y", "foo"),
+        Ok(json!("changed"))
+    );
+    project
+        .craft_in("packages/x")
+        .arg("update")
+        .assert()
+        .success()
+        .stdout(contains("new contents").not());
 }
 
 #[test]
@@ -787,6 +905,57 @@ fn replaced_tarball(registry: &MockRegistry, dependency: &str) -> Project {
 fn remove_installed_files(project: &Project) {
     std::fs::remove_dir_all(project.store_dir()).expect("remove the store");
     std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
+}
+
+/// Publishes `ms` and `foo`, both exporting `contents`.
+fn publish_tarballs(registry: &MockRegistry, contents: &str) {
+    let index = format!("module.exports = '{contents}';\n");
+    registry
+        .publish(PackageFixture::new("ms", "2.0.0").file("index.js", &index))
+        .publish(PackageFixture::new("foo", "1.0.0").file("index.js", &index));
+}
+
+/// An installed workspace of `packages/x` and `packages/y` with these dependencies.
+fn workspace_with(registry: &MockRegistry, x: Value, y: Value) -> Project {
+    let project = Project::workspace(
+        registry,
+        json!({ "name": "repo", "workspaces": ["packages/*"] }),
+        &[
+            ("packages/x", json!({ "name": "x", "dependencies": x })),
+            ("packages/y", json!({ "name": "y", "dependencies": y })),
+        ],
+    );
+    project.craft().arg("install").assert().success();
+    project
+}
+
+/// Runs `command`, which fails, then what each hint suggests until that succeeds. A hint without a
+/// directory is followed where the last command ran. Returns what was suggested.
+fn follow_hints(project: &Project, command: &str) -> Vec<String> {
+    let mut dir = ".".to_string();
+    let mut args = command.to_string();
+    let mut followed = Vec::new();
+    for _ in 0..5 {
+        let output = project
+            .craft_in(&dir)
+            .args(args.split(' '))
+            .output()
+            .expect("run craft");
+        if output.status.success() {
+            return followed;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let (_, hint) = stderr
+            .split_once("run `craft ")
+            .unwrap_or_else(|| panic!("no hint in: {stderr}"));
+        let (suggested, rest) = hint.split_once('`').expect("a closing backtick");
+        if let Some(member) = rest.trim().strip_prefix("in ") {
+            dir = member.to_string();
+        }
+        args = suggested.to_string();
+        followed.push(format!("{args} in {dir}"));
+    }
+    panic!("the hints never end: {followed:?}");
 }
 
 /// How many tarball URL packages `node_modules/.craft` holds.

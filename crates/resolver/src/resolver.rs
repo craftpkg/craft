@@ -5,7 +5,7 @@ use crate::sources::{
 };
 use crate::{ArtifactSource, NpmResolver, ResolvedArtifact, download_artifact::DownloadArtifact};
 use anyhow::{Context as _, anyhow};
-use contract::{Context, IntegrityError, LockfileError, Result, SpecError};
+use contract::{Context, IntegrityError, LockfileError, Result, SpecError, UpdateHint};
 use lockfile::{LockedSource, Lockfile};
 use network::Network;
 use package::{DependencySpec, InstallPackage, LockUse};
@@ -66,6 +66,12 @@ impl Resolver {
                 self.locked.unlock_tarball(&tarball_source(&url));
             }
         }
+        self
+    }
+
+    /// Lets every tarball in craft.lock have new contents.
+    pub fn accepting_new_tarballs(mut self) -> Self {
+        self.locked.unlock_all_tarballs();
         self
     }
 
@@ -204,12 +210,12 @@ impl Resolver {
             .map_err(|broken| match broken {
                 BrokenHash::Different => LockfileError::DifferentHashes {
                     address: url.to_string(),
-                    update: update_command(package),
-                    member: None,
+                    hint: update_hint(package),
                 },
-                BrokenHash::Unreadable(integrity) => {
-                    LockfileError::UnreadableHash(IntegrityError::Invalid { integrity })
-                }
+                BrokenHash::Unreadable(integrity) => LockfileError::UnreadableHash {
+                    error: IntegrityError::Invalid { integrity },
+                    hint: update_hint(package),
+                },
             })?;
         let is_missing = self.is_frozen && locked == LockedTarball::Unlocked;
         if is_missing {
@@ -229,8 +235,7 @@ impl Resolver {
             RemoteTarball::Changed { expected, actual } => Err(LockfileError::TarballChanged {
                 expected,
                 actual,
-                update: update_command(package),
-                member: None,
+                hint: update_hint(package),
             }
             .into()),
         }
@@ -298,12 +303,15 @@ fn tarball_source(url: &str) -> LockedSource {
     }
 }
 
-/// The command that accepts new contents for the tarball `package` asks for. Only the project's
-/// own dependencies, which are pinned, can be updated by name.
-fn update_command(package: &InstallPackage) -> String {
+/// How to accept new contents for the tarball `package` asks for. Pinned ones are dependencies of
+/// the project, which can be updated by name; others may be deeper, or not in craft.lock by name.
+fn update_hint(package: &InstallPackage) -> UpdateHint {
     match package.lock_use {
-        LockUse::Pinned(_) => format!("craft update {}", package.name),
-        _ => "craft update".to_string(),
+        LockUse::Pinned(_) => UpdateHint {
+            command: format!("craft update {}", package.name),
+            member: None,
+        },
+        _ => UpdateHint::everything(),
     }
 }
 

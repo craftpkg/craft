@@ -123,6 +123,11 @@ impl LockPreferences {
         self.tarballs.remove(&address(source));
     }
 
+    /// [`Self::unlock_tarball`] for all of them.
+    pub fn unlock_all_tarballs(&mut self) {
+        self.tarballs.clear();
+    }
+
     fn lock_tarballs(&mut self, lockfile: &Lockfile) {
         for package in lockfile.packages.values() {
             let Some(locked) = locked_tarball(&package.resolution) else {

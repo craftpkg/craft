@@ -79,6 +79,12 @@ impl InstallPipe {
         self
     }
 
+    /// Lets every tarball in the lockfile have new contents, whichever importer needs it.
+    pub fn accepting_new_tarballs(mut self) -> Self {
+        self.resolver = self.resolver.accepting_new_tarballs();
+        self
+    }
+
     /// Resolves only from the lockfile; anything it doesn't record is an error.
     pub fn frozen(mut self) -> Self {
         self.resolver = self.resolver.frozen();
@@ -530,7 +536,7 @@ fn is_never_skipped(error: &anyhow::Error) -> bool {
             LockfileError::EntryLost { .. }
                 | LockfileError::TarballChanged { .. }
                 | LockfileError::DifferentHashes { .. }
-                | LockfileError::UnreadableHash(_)
+                | LockfileError::UnreadableHash { .. }
         )
     );
     is_lockfile_broken || is_invalid_name(error)
@@ -538,12 +544,11 @@ fn is_never_skipped(error: &anyhow::Error) -> bool {
 
 /// `error` with the workspace package `importer` as where to run the update it suggests.
 fn updated_in(importer: &str, mut error: anyhow::Error) -> anyhow::Error {
-    if let Some(
-        LockfileError::TarballChanged { member, .. }
-        | LockfileError::DifferentHashes { member, .. },
-    ) = error.downcast_mut()
-    {
-        *member = Some(importer.to_string());
+    let hint = error
+        .downcast_mut()
+        .and_then(LockfileError::update_hint_mut);
+    if let Some(hint) = hint {
+        hint.member = Some(importer.to_string());
     }
     error
 }

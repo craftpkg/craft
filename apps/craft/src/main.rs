@@ -72,17 +72,16 @@ fn report(error: &anyhow::Error) -> ExitCode {
 /// Advice for failures with a common, fixable cause.
 fn hint(error: &anyhow::Error) -> Option<String> {
     match error.downcast_ref() {
-        Some(LockfileError::TarballChanged { update, member, .. }) => {
+        Some(LockfileError::TarballChanged { hint, .. }) => {
             return Some(format!(
-                "the file has changed since craft.lock was written; if you expected that, run {}",
-                update_in(update, member.as_deref())
+                "the file has changed since craft.lock was written; if you expected that, run {hint}"
             ));
         }
-        Some(LockfileError::DifferentHashes { update, member, .. }) => {
-            return Some(format!(
-                "to accept the file the server has now, run {}",
-                update_in(update, member.as_deref())
-            ));
+        Some(
+            LockfileError::DifferentHashes { hint, .. }
+            | LockfileError::UnreadableHash { hint, .. },
+        ) => {
+            return Some(format!("to accept the file the server has now, run {hint}"));
         }
         _ => {}
     }
@@ -99,11 +98,4 @@ fn hint(error: &anyhow::Error) -> Option<String> {
         }
     })?;
     Some(advice.to_string())
-}
-
-fn update_in(update: &str, member: Option<&str>) -> String {
-    match member {
-        Some(member) => format!("`{update}` in {member}"),
-        None => format!("`{update}`"),
-    }
 }

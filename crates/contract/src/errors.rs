@@ -1,3 +1,5 @@
+use std::fmt::Display;
+
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -148,26 +150,21 @@ pub enum LockfileError {
     #[error("{dependency} is not in craft.lock; run `craft install` to update it")]
     EntryLost { dependency: String },
 
-    /// `update` is the command that accepts the new contents, to be run in `member` when a
-    /// workspace package other than the root needs the tarball.
     #[error("tarball integrity mismatch: expected {expected}, got {actual}")]
     TarballChanged {
         expected: String,
         actual: String,
-        update: String,
-        member: Option<String>,
+        hint: UpdateHint,
     },
 
-    /// `update` and `member` are those of [`LockfileError::TarballChanged`].
     #[error("craft.lock has different hashes for {address}")]
-    DifferentHashes {
-        address: String,
-        update: String,
-        member: Option<String>,
-    },
+    DifferentHashes { address: String, hint: UpdateHint },
 
-    #[error(transparent)]
-    UnreadableHash(IntegrityError),
+    #[error("{error}")]
+    UnreadableHash {
+        error: IntegrityError,
+        hint: UpdateHint,
+    },
 
     #[error(
         "craft.lock has lockfileVersion {found}, but this craft reads up to {supported}; upgrade craft"
@@ -176,6 +173,46 @@ pub enum LockfileError {
 
     #[error("{path} is inside the workspace at {root}; remove it")]
     Stray { path: String, root: String },
+}
+
+impl LockfileError {
+    /// How to accept a tarball that craft.lock refuses.
+    pub fn update_hint_mut(&mut self) -> Option<&mut UpdateHint> {
+        match self {
+            Self::TarballChanged { hint, .. }
+            | Self::DifferentHashes { hint, .. }
+            | Self::UnreadableHash { hint, .. } => Some(hint),
+            _ => None,
+        }
+    }
+}
+
+/// The command that accepts the contents a tarball has now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateHint {
+    pub command: String,
+    /// The workspace package to run it in, when it matters and isn't the root.
+    pub member: Option<String>,
+}
+
+impl UpdateHint {
+    /// `craft update` without names, which accepts every tarball wherever it runs.
+    pub fn everything() -> Self {
+        Self {
+            command: "craft update".to_string(),
+            member: None,
+        }
+    }
+}
+
+impl Display for UpdateHint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "`{}`", self.command)?;
+        match &self.member {
+            Some(member) => write!(f, " in {member}"),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Error, Debug)]
