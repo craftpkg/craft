@@ -23,7 +23,7 @@ pub struct LockPreferences {
     /// Every craft.lock key with its version, whatever the source.
     versions: HashMap<String, String>,
     /// What each tarball that isn't refreshed must contain, by its [`address`].
-    tarballs: HashMap<LockedSource, LockedTarball>,
+    tarballs: HashMap<LockedSource, TarballAnswer>,
 }
 
 /// What craft.lock says about the contents of a tarball dependency.
@@ -34,6 +34,17 @@ pub enum LockedTarball {
     WithoutHash,
     Hash(Integrity),
 }
+
+/// Why craft.lock can't say what a tarball must contain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrokenHash {
+    /// Its entries for one address have different hashes.
+    Different,
+    /// The hash as craft.lock has it.
+    Unreadable(String),
+}
+
+type TarballAnswer = Result<LockedTarball, BrokenHash>;
 
 /// What craft.lock says a package's dependencies resolved to, by name, as craft.lock keys.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -114,16 +125,21 @@ impl LockPreferences {
 
     fn lock_tarballs(&mut self, lockfile: &Lockfile) {
         for package in lockfile.packages.values() {
-            let Some(locked) = LockedTarball::from_locked(&package.resolution) else {
+            let Some(locked) = locked_tarball(&package.resolution) else {
                 continue;
             };
             let known = self
                 .tarballs
                 .entry(address(&package.resolution))
-                .or_insert(LockedTarball::WithoutHash);
-            if *known == LockedTarball::WithoutHash {
-                *known = locked;
+                .or_insert(Ok(LockedTarball::WithoutHash));
+            let adds_nothing = locked == Ok(LockedTarball::WithoutHash) || locked == *known;
+            if adds_nothing {
+                continue;
             }
+            *known = match known {
+                Ok(LockedTarball::WithoutHash) => locked,
+                _ => Err(BrokenHash::Different),
+            };
         }
     }
 
@@ -249,14 +265,14 @@ impl LockPreferences {
 
     /// What `lock_use` requires of the contents of the tarball at `source`, whose own hash is
     /// ignored.
-    pub fn tarball(&self, lock_use: &LockUse, source: &LockedSource) -> LockedTarball {
+    pub fn tarball(&self, lock_use: &LockUse, source: &LockedSource) -> TarballAnswer {
         if *lock_use == LockUse::Fresh {
-            return LockedTarball::Unlocked;
+            return Ok(LockedTarball::Unlocked);
         }
         self.tarballs
             .get(&address(source))
             .cloned()
-            .unwrap_or(LockedTarball::Unlocked)
+            .unwrap_or(Ok(LockedTarball::Unlocked))
     }
 
     fn preferred_commit(&self, clone_url: &str) -> Option<&str> {
@@ -317,21 +333,6 @@ impl Pin {
     }
 }
 
-impl LockedTarball {
-    /// `None` for sources that aren't tarball dependencies.
-    fn from_locked(source: &LockedSource) -> Option<Self> {
-        let (LockedSource::Tarball { integrity, .. }
-        | LockedSource::LocalTarball { integrity, .. }) = source
-        else {
-            return None;
-        };
-        let hash = integrity
-            .as_deref()
-            .and_then(|integrity| Integrity::parse(integrity).ok());
-        Some(hash.map_or(Self::WithoutHash, Self::Hash))
-    }
-}
-
 impl LockedVersion {
     fn artifact(&self) -> ResolvedArtifact {
         ResolvedArtifact {
@@ -353,6 +354,22 @@ impl LockedVersion {
 /// What a locked package is regardless of the peers it was resolved with.
 pub(crate) fn release(package: &LockedPackage) -> LockedRelease<'_> {
     (&package.name, &package.version, &package.resolution)
+}
+
+/// `None` for sources that aren't tarball dependencies.
+fn locked_tarball(source: &LockedSource) -> Option<TarballAnswer> {
+    let (LockedSource::Tarball { integrity, .. } | LockedSource::LocalTarball { integrity, .. }) =
+        source
+    else {
+        return None;
+    };
+    let Some(integrity) = integrity else {
+        return Some(Ok(LockedTarball::WithoutHash));
+    };
+    let hash = Integrity::parse(integrity)
+        .map(LockedTarball::Hash)
+        .map_err(|_| BrokenHash::Unreadable(integrity.clone()));
+    Some(hash)
 }
 
 /// Where a tarball dependency is, regardless of its contents.
@@ -639,26 +656,80 @@ mod tests {
         let mut preferences =
             LockPreferences::from_lockfile(&lockfile, &refreshed, Path::new("/work/app"));
         let ms = tarball("https://x.test/ms.tgz", None);
-        let ms_hash = LockedTarball::Hash(Integrity::sha512_of(b"ms"));
+        let ms_hash = Ok(LockedTarball::Hash(Integrity::sha512_of(b"ms")));
 
         for lock_use in [LockUse::Preferred, pinned("ms@url"), recorded("ms@url")] {
             let answer = |url: &str| preferences.tarball(&lock_use, &tarball(url, None));
 
             assert_eq!(answer("https://x.test/ms.tgz"), ms_hash);
-            assert_eq!(answer("https://x.test/old.tgz"), LockedTarball::WithoutHash);
-            assert_eq!(answer("https://x.test/new.tgz"), LockedTarball::Unlocked);
-            assert_eq!(answer("https://x.test/other.tgz"), LockedTarball::Unlocked);
+            assert_eq!(
+                answer("https://x.test/old.tgz"),
+                Ok(LockedTarball::WithoutHash)
+            );
+            assert_eq!(
+                answer("https://x.test/new.tgz"),
+                Ok(LockedTarball::Unlocked)
+            );
+            assert_eq!(
+                answer("https://x.test/other.tgz"),
+                Ok(LockedTarball::Unlocked)
+            );
         }
         assert_eq!(
             preferences.tarball(&LockUse::Fresh, &ms),
-            LockedTarball::Unlocked
+            Ok(LockedTarball::Unlocked)
         );
 
         preferences.unlock_tarball(&tarball("https://x.test/ms.tgz", Some(b"ms")));
         assert_eq!(
             preferences.tarball(&recorded("ms@url"), &ms),
-            LockedTarball::Unlocked
+            Ok(LockedTarball::Unlocked)
         );
+    }
+
+    #[test]
+    fn test_hashes_that_differ_or_cannot_be_read_are_broken() {
+        let unreadable = |hash: &str| LockedSource::Tarball {
+            url: "https://x.test/ms.tgz".to_string(),
+            integrity: Some(hash.to_string()),
+        };
+        let locked = |contents: Option<&[u8]>| tarball("https://x.test/ms.tgz", contents);
+        let hash = Ok(LockedTarball::Hash(Integrity::sha512_of(b"ms")));
+        let cases = [
+            (vec![locked(Some(b"ms")), locked(Some(b"ms"))], hash.clone()),
+            (vec![locked(Some(b"ms")), locked(None)], hash),
+            (
+                vec![locked(Some(b"ms")), locked(Some(b"other")), locked(None)],
+                Err(BrokenHash::Different),
+            ),
+            (
+                vec![locked(Some(b"ms")), unreadable("md5-abc")],
+                Err(BrokenHash::Different),
+            ),
+            (
+                vec![locked(None), unreadable("md5-abc")],
+                Err(BrokenHash::Unreadable("md5-abc".to_string())),
+            ),
+        ];
+        for (sources, expected) in cases {
+            let mut lockfile = Lockfile::default();
+            for (index, source) in sources.into_iter().enumerate() {
+                let package = LockedPackage::new("ms", "2.0.0", source);
+                lockfile.packages.insert(format!("ms@{index}"), package);
+            }
+            let answer = |refreshed: &[&str], lock_use: &LockUse| {
+                let refreshed = refreshed.iter().map(ToString::to_string).collect();
+                LockPreferences::from_lockfile(&lockfile, &refreshed, Path::new("/work/app"))
+                    .tarball(lock_use, &locked(None))
+            };
+
+            assert_eq!(answer(&[], &pinned("ms@0")), expected);
+            assert_eq!(
+                answer(&["ms@0"], &recorded("ms@0")),
+                Ok(LockedTarball::Unlocked)
+            );
+            assert_eq!(answer(&[], &LockUse::Fresh), Ok(LockedTarball::Unlocked));
+        }
     }
 
     #[test]

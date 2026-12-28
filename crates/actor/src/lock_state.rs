@@ -4,7 +4,8 @@ use contract::{Context, LockfileError, Result, WorkspaceError};
 use lockfile::{Importer, LockedDependency, LockedSource, Lockfile, ROOT_IMPORTER};
 use node_semver::Version;
 use package::{
-    DependencySection, InstallPackage, LockUse, ProjectManifest, Workspace, WorkspacePackage,
+    DependencySection, DependencySpec, InstallPackage, LockUse, ProjectManifest, Workspace,
+    WorkspacePackage,
 };
 use pipeline::{
     INSTALLED_STATE, ScriptPolicy, Specifiers, VIRTUAL_STORE_DIR, declared_bins,
@@ -154,7 +155,8 @@ pub(crate) fn with_lock_use(
 /// How the lockfile answers one of `importer`'s own dependencies: with the version its entry
 /// locked while package.json still lists it with that specifier, in any section, else with the
 /// highest version another importer locked for the same name and specifier. Otherwise it is
-/// resolved afresh, though its own dependencies may still come from the lockfile.
+/// resolved afresh, though its own dependencies may still come from the lockfile. A tarball URL
+/// must match the hash another package locked it with, so the lockfile answers for it too.
 fn lock_use(lockfile: Option<&Lockfile>, importer: &str, package: &InstallPackage) -> LockUse {
     let Some(lockfile) = lockfile else {
         return LockUse::Fresh;
@@ -163,11 +165,15 @@ fn lock_use(lockfile: Option<&Lockfile>, importer: &str, package: &InstallPackag
         let importer = lockfile.importer(importer)?;
         entries_in_any_section(importer, package).next()
     };
-    locked_entry(lockfile, importer, package)
+    let key = locked_entry(lockfile, importer, package)
         .or_else(in_any_section)
         .and_then(|entry| pinned_key(lockfile, entry))
-        .or_else(|| highest_key_elsewhere(lockfile, importer, package))
-        .map_or(LockUse::Fresh, |key| LockUse::Pinned(key.to_string()))
+        .or_else(|| highest_key_elsewhere(lockfile, importer, package));
+    match key {
+        Some(key) => LockUse::Pinned(key.to_string()),
+        None if is_tarball_url(package) => LockUse::Preferred,
+        None => LockUse::Fresh,
+    }
 }
 
 /// True when `node_modules` is what `lockfile` describes, so there is nothing to do as long as
@@ -396,6 +402,11 @@ fn highest_key_elsewhere<'a>(
         .max_by_key(|key| (Version::parse(&lockfile.packages[*key].version).ok(), *key))
 }
 
+fn is_tarball_url(package: &InstallPackage) -> bool {
+    let spec = DependencySpec::parse(&package.name, package.version.as_deref());
+    matches!(spec, Ok(DependencySpec::Tarball { .. }))
+}
+
 /// What `node_modules` was last laid out from, so an unchanged project can skip the install
 /// entirely.
 fn installed_state_path(context: &Context) -> std::path::PathBuf {
@@ -472,6 +483,22 @@ mod tests {
                 "react (not in package.json)",
                 "packages/a is not in the workspace",
             ]
+        );
+    }
+
+    #[test]
+    fn test_a_new_tarball_url_is_still_compared() {
+        let lockfile = lockfile(&[("a", "^19", "react@19.1.0")]);
+        let url = "https://example.com/react.tgz";
+
+        assert_eq!(
+            lock_use(Some(&lockfile), "b", &react(url)),
+            LockUse::Preferred
+        );
+        assert_eq!(lock_use(None, "b", &react(url)), LockUse::Fresh);
+        assert_eq!(
+            lock_use(Some(&lockfile), "b", &react("github:o/react")),
+            LockUse::Fresh
         );
     }
 

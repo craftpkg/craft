@@ -1,11 +1,11 @@
-use crate::locked::{LockPreferences, LockedTarball, RecordedDependencies};
+use crate::locked::{BrokenHash, LockPreferences, LockedTarball, RecordedDependencies};
 use crate::sources::{
     RemoteTarball, fetch_remote_tarball, resolve_directory, resolve_git, resolve_link,
     resolve_local_tarball, resolve_path, stored_tarball,
 };
 use crate::{ArtifactSource, NpmResolver, ResolvedArtifact, download_artifact::DownloadArtifact};
 use anyhow::{Context as _, anyhow};
-use contract::{Context, LockfileError, Result, SpecError};
+use contract::{Context, IntegrityError, LockfileError, Result, SpecError};
 use lockfile::{LockedSource, Lockfile};
 use network::Network;
 use package::{DependencySpec, InstallPackage, LockUse};
@@ -198,7 +198,19 @@ impl Resolver {
         requested_name: Option<&str>,
         url: &str,
     ) -> Result<ResolvedArtifact> {
-        let locked = self.locked.tarball(&package.lock_use, &tarball_source(url));
+        let locked = self
+            .locked
+            .tarball(&package.lock_use, &tarball_source(url))
+            .map_err(|broken| match broken {
+                BrokenHash::Different => LockfileError::DifferentHashes {
+                    address: url.to_string(),
+                    update: update_command(package),
+                    member: None,
+                },
+                BrokenHash::Unreadable(integrity) => {
+                    LockfileError::UnreadableHash(IntegrityError::Invalid { integrity })
+                }
+            })?;
         let is_missing = self.is_frozen && locked == LockedTarball::Unlocked;
         if is_missing {
             return Err(LockfileError::NotLocked {
@@ -218,6 +230,7 @@ impl Resolver {
                 expected,
                 actual,
                 update: update_command(package),
+                member: None,
             }
             .into()),
         }

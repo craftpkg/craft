@@ -475,6 +475,139 @@ fn a_store_entry_under_a_shortened_hash_is_not_trusted() {
 }
 
 #[test]
+fn different_hashes_for_one_tarball_url_are_refused() {
+    for (dependency, update) in [("ms", "craft update ms"), ("a", "craft update")] {
+        let registry = MockRegistry::start();
+        let project = project_with_tarball(&registry, &[dependency]);
+        registry.publish(PackageFixture::new("ms", "2.0.0").file("index.js", CHANGED_MS));
+        let changed = Project::new(&registry, project.package_json());
+        changed.craft().arg("install").assert().success();
+        let url = registry.tarball_url("ms", "2.0.0");
+        let ms_key = format!("ms@{url}");
+        let mut lock = lockfile(&project);
+        lock["packages"][format!("aaa@{url}")] = lockfile(&changed)["packages"][&ms_key].clone();
+        project.write_file("craft.lock", &lock.to_string());
+        remove_installed_files(&project);
+
+        for command in ["ci", "install"] {
+            project.craft().arg(command).assert().failure().stderr(
+                contains(format!(
+                    "\n  caused by: craft.lock has different hashes for {url}\n"
+                ))
+                .and(contains(format!("run `{update}`\n"))),
+            );
+        }
+
+        let update: Vec<&str> = update.split(' ').skip(1).collect();
+        project.craft().args(update).assert().success();
+        project.craft().arg("ci").assert().success();
+    }
+}
+
+#[test]
+fn a_tarball_hash_that_cannot_be_read_is_refused() {
+    let registry = MockRegistry::start();
+    let url = registry.tarball_url("ms", "2.0.0");
+    registry.publish(PackageFixture::new("ms", "2.0.0"));
+    for section in ["dependencies", "optionalDependencies"] {
+        let project = Project::new(&registry, json!({ section: { "ms": url } }));
+        project.craft().arg("install").assert().success();
+        let mut lock = lockfile(&project);
+        lock["packages"][format!("ms@{url}")]["resolution"]["integrity"] = json!("md5-abc");
+        project.write_file("craft.lock", &lock.to_string());
+
+        for command in ["ci", "install"] {
+            project
+                .craft()
+                .arg(command)
+                .assert()
+                .failure()
+                .stderr(contains("unsupported or malformed integrity: md5-abc"));
+        }
+
+        project.craft().args(["update", "ms"]).assert().success();
+        project.craft().arg("ci").assert().success();
+    }
+}
+
+#[test]
+fn a_locked_url_added_by_hand_is_compared() {
+    let registry = MockRegistry::start();
+    let project = replaced_tarball(&registry, "a");
+    let url = registry.tarball_url("ms", "2.0.0");
+    let manifest = json!({ "dependencies": { "a": "^1.0.0", "ms": url } });
+    project.write_file("package.json", &manifest.to_string());
+
+    project
+        .craft()
+        .arg("install")
+        .assert()
+        .failure()
+        .stderr(contains("tarball integrity mismatch"));
+
+    project.craft().arg("update").assert().success();
+    assert_eq!(project.require("ms"), Ok(json!("changed")));
+    assert_eq!(ms_contents_of_a(&project), "changed");
+}
+
+#[test]
+fn a_changed_tarball_of_a_member_names_where_to_update() {
+    let registry = MockRegistry::start();
+    let url = registry.tarball_url("ms", "2.0.0");
+    registry.publish(PackageFixture::new("a", "1.0.0").dependency("ms", &url));
+    for (dependencies, update) in [
+        (json!({ "ms": url }), "craft update ms"),
+        (json!({ "a": "^1.0.0" }), "craft update"),
+    ] {
+        registry.publish(PackageFixture::new("ms", "2.0.0").file("index.js", ORIGINAL_MS));
+        let project = Project::workspace(
+            &registry,
+            json!({ "name": "repo", "workspaces": ["packages/*"] }),
+            &[(
+                "packages/x",
+                json!({ "name": "x", "dependencies": dependencies }),
+            )],
+        );
+        project.craft().arg("install").assert().success();
+        registry.publish(PackageFixture::new("ms", "2.0.0").file("index.js", CHANGED_MS));
+        remove_installed_files(&project);
+
+        project
+            .craft()
+            .arg("ci")
+            .assert()
+            .failure()
+            .stderr(contains(format!("run `{update}` in packages/x\n")));
+
+        let update: Vec<&str> = update.split(' ').skip(1).collect();
+        project
+            .craft_in("packages/x")
+            .args(update)
+            .assert()
+            .success();
+        project.craft().arg("ci").assert().success();
+    }
+}
+
+#[test]
+fn adding_another_package_refuses_a_changed_tarball() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("other", "1.0.0"));
+    let project = replaced_tarball(&registry, "ms");
+    let files = || ["package.json", "craft.lock"].map(|file| project.read_file(file));
+    let before = files();
+
+    project
+        .craft()
+        .args(["add", "other"])
+        .assert()
+        .failure()
+        .stderr(contains("tarball integrity mismatch"));
+
+    assert_eq!(files(), before);
+}
+
+#[test]
 fn a_locked_tarball_without_a_hash_gets_one() {
     let registry = MockRegistry::start();
     let project = project_with_tarball(&registry, &["ms"]);

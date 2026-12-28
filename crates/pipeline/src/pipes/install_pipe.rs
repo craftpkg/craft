@@ -116,7 +116,8 @@ impl InstallPipe {
             }
             Err(error) if is_root => return Err(error),
             Err(error) => {
-                return Err(error.context(format!("could not install {}", importer.id)));
+                return Err(updated_in(&importer.id, error)
+                    .context(format!("could not install {}", importer.id)));
             }
         };
         let kind = if package.is_optional {
@@ -525,9 +526,26 @@ fn all_resolved<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
 fn is_never_skipped(error: &anyhow::Error) -> bool {
     let is_lockfile_broken = matches!(
         error.downcast_ref(),
-        Some(LockfileError::EntryLost { .. } | LockfileError::TarballChanged { .. })
+        Some(
+            LockfileError::EntryLost { .. }
+                | LockfileError::TarballChanged { .. }
+                | LockfileError::DifferentHashes { .. }
+                | LockfileError::UnreadableHash(_)
+        )
     );
     is_lockfile_broken || is_invalid_name(error)
+}
+
+/// `error` with the workspace package `importer` as where to run the update it suggests.
+fn updated_in(importer: &str, mut error: anyhow::Error) -> anyhow::Error {
+    if let Some(
+        LockfileError::TarballChanged { member, .. }
+        | LockfileError::DifferentHashes { member, .. },
+    ) = error.downcast_mut()
+    {
+        *member = Some(importer.to_string());
+    }
+    error
 }
 
 fn failure_message(package: &InstallPackage, ancestry: &[NodeId]) -> String {

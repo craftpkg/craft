@@ -148,13 +148,26 @@ pub enum LockfileError {
     #[error("{dependency} is not in craft.lock; run `craft install` to update it")]
     EntryLost { dependency: String },
 
-    /// `update` is the command that accepts the new contents.
+    /// `update` is the command that accepts the new contents, to be run in `member` when a
+    /// workspace package other than the root needs the tarball.
     #[error("tarball integrity mismatch: expected {expected}, got {actual}")]
     TarballChanged {
         expected: String,
         actual: String,
         update: String,
+        member: Option<String>,
     },
+
+    /// `update` and `member` are those of [`LockfileError::TarballChanged`].
+    #[error("craft.lock has different hashes for {address}")]
+    DifferentHashes {
+        address: String,
+        update: String,
+        member: Option<String>,
+    },
+
+    #[error(transparent)]
+    UnreadableHash(IntegrityError),
 
     #[error(
         "craft.lock has lockfileVersion {found}, but this craft reads up to {supported}; upgrade craft"
