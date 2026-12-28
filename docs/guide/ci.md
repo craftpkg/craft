@@ -10,6 +10,8 @@ craft ci
 
 [`craft ci`](/reference/ci) removes `node_modules` and installs from `craft.lock`. It fails, before deleting or downloading anything, when `craft.lock` is missing or doesn't match `package.json`, listing every difference. `craft install` behaves the same way under `CI`, without removing `node_modules` first.
 
+Every package gets exactly its locked version, and a tarball that doesn't match its hash in `craft.lock` [stops the install](./troubleshooting#tarball-integrity-mismatch).
+
 In a [workspace](./workspaces#continuous-integration), it does this for every package, from any folder.
 
 Production images can leave out `devDependencies`:

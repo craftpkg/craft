@@ -26,8 +26,8 @@ Plus the [global options](./cli#global-options).
 ## What it does
 
 1. Reads `package.json` and `craft.lock`. If they match what's already installed, prints `Already up to date` and stops.
-2. Resolves the dependency graph. Direct dependencies keep exactly their locked version, and deeper ones prefer the versions in `craft.lock`. Dependencies whose specifier changed in `package.json` resolve afresh. See [Lockfile](/guide/lockfile#how-installs-use-it).
-3. Downloads what the global store doesn't have yet, checking each tarball's integrity.
+2. Resolves the dependency graph. Packages in `craft.lock` keep exactly their locked version, dependencies of dependencies included. Dependencies whose specifier changed in `package.json` resolve afresh. See [Lockfile](/guide/lockfile#how-installs-use-it).
+3. Downloads what the global store doesn't have yet, checking each tarball against its hash.
 4. Lays out `node_modules` from the store and removes what's no longer used. See [How it works](/guide/how-it-works).
 5. Runs install scripts of [trusted dependencies](/guide/install-scripts), then the project's own `preinstall`, `install`, `postinstall` and `prepare`.
 6. Writes `craft.lock` if it changed, and prints what changed.

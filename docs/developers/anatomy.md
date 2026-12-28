@@ -122,7 +122,7 @@ Resolution is a recursive walk in which every dependency is its own async task. 
 
 ```mermaid
 flowchart TD
-  req(["request: debug@^4.3"]) --> asked{{"same name and range<br/>asked before?"}}
+  req(["request: debug@^4.3"]) --> asked{{"same request<br/>asked before?"}}
   asked -- yes --> reuse["reuse that answer"]
   asked -- no --> locked{{"in craft.lock?"}}
   locked -- yes --> chosen
@@ -140,11 +140,11 @@ flowchart TD
 
 Three tables make that work:
 
-- **Requests**: one slot per name and range. The first task to ask resolves it; every later task with the same request waits on that slot and reuses the answer. The slot is released before recursing, so a dependency cycle finds the node instead of waiting on itself.
+- **Requests**: one slot per name and range, and per recorded version when the request comes from a package in `craft.lock`. The first task to ask resolves it; every later task with the same request waits on that slot and reuses the answer. The slot is released before recursing, so a dependency cycle finds the node instead of waiting on itself.
 - **Metadata**: one `OnceCell` per package name. However many ranges of `debug` the tree asks for, its metadata is read or fetched once.
 - **Claimed nodes**: one entry per resolved version. Only the first task to reach `debug@4.4.3` downloads it and walks its dependencies; the others just record an edge.
 
-With a lockfile, versions come from `craft.lock` and no registry metadata is read at all. Packages for another platform (an esbuild binary for Windows on a Mac) are recorded in the graph so the lockfile stays the same everywhere, but never downloaded.
+With a lockfile, versions come from `craft.lock` and no registry metadata is read at all. The dependencies of a locked package get exactly the versions recorded for it, whichever other versions are locked. Packages for another platform (an esbuild binary for Windows on a Mac) are recorded in the graph so the lockfile stays the same everywhere, but never downloaded.
 
 ## Metadata, kept lean
 

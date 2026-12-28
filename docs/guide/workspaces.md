@@ -128,9 +128,16 @@ Run one `craft add` at a time. Two at once in different members both change thei
 
 `craft update` updates the package you are in, and `craft update -w` updates the root. The direct dependencies of other members stay at their locked versions, so two members can end up with different versions of one package. Links to members are left alone.
 
-::: warning Deeper dependencies can move
-Only direct dependencies are held at their exact locked version. A dependency of a dependency gets the highest version in `craft.lock` that fits its range. An update in one member can therefore change it for the others too, or settle on a version that another member locked rather than the newest. See [Lockfile](./lockfile#how-installs-use-it).
-:::
+Members on the same version of a package share its dependencies, so an update in one member can move those for the others too.
+
+When a [tarball URL](./dependency-sources#tarball-urls) has a new file, the error names the member to update it in:
+
+```text
+error: could not install packages/ui
+  caused by: failed to install foo@https://example.com/foo.tgz
+  caused by: tarball integrity mismatch: expected sha512-…, got sha512-…
+  hint: the file has changed since craft.lock was written; if you expected that, run `craft update foo` in packages/ui
+```
 
 ## Remove dependencies
 

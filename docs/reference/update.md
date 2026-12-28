@@ -20,7 +20,10 @@ Plus the [global options](./cli#global-options).
 
 ## Within the specifiers
 
-Without `--latest`, `package.json` doesn't change. craft re-resolves the named dependencies (or all of them), ignoring their locked versions, to the newest versions their ranges allow, along with their own dependencies. Other direct dependencies keep what's locked.
+Without `--latest`, `package.json` doesn't change. craft moves dependencies to the newest versions their ranges allow, ignoring their locked versions:
+
+- **`craft update`** moves all your dependencies, and their own dependencies too.
+- **`craft update express`** moves `express`. Its own dependencies stay on their locked versions unless `express` itself moves. Then each gets the highest version in `craft.lock` that fits, or the newest one when none does. Your other dependencies keep what's locked.
 
 ```text
 $ craft update
@@ -34,6 +37,21 @@ In a [workspace](/guide/workspaces#update-dependencies), only the package you ar
 ```text
 @acme/ui is a workspace package (packages/ui), so there is nothing to update
 ```
+
+## Tarball URLs
+
+An update downloads [tarball URLs](/guide/dependency-sources#tarball-urls) again. When a file has changed, craft accepts it, records its new hash in `craft.lock` and tells you:
+
+```text
+$ craft update foo
+new contents: foo (https://example.com/foo.tgz)
+1 package installed in 0.2s
+```
+
+- **`craft update <name>`** accepts a new file only for what you name. If craft comes across another changed tarball, the update fails.
+- **`craft update`** accepts changed files everywhere, also for dependencies of dependencies. In a workspace that includes the other members' tarballs, but those keep the locked file as long as your machine still has a copy of it.
+
+With `--offline`, craft uses the file it downloaded earlier.
 
 ## To the latest versions
 

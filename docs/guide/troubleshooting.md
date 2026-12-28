@@ -52,6 +52,39 @@ A private registry, or a proxy that inspects TLS, presents a certificate signed 
 
 A frozen install (`craft ci`, `--frozen-lockfile`, or any install with `CI` set) found `package.json` changed without `craft.lock`. Run `craft install` locally and commit the updated lockfile.
 
+### `tarball integrity mismatch`
+
+```text
+error: failed to install ms@https://example.com/ms.tgz
+  caused by: tarball integrity mismatch: expected sha512-…, got sha512-…
+  hint: the file has changed since craft.lock was written; if you expected that, run `craft update ms`
+```
+
+`craft.lock` records a hash of every tarball, and the file craft found is a different one. If you know why it changed, run the command in the hint and commit `craft.lock`. If you don't, find out first: someone may have replaced the file.
+
+For a `file:` tarball that you rebuilt, the hint is `craft install`. In a workspace, a `craft update` hint can also name the folder to run it in.
+
+Without a hint, the package comes from a registry. The download was damaged on the way, or the registry now has another file. Try again, and check your proxy.
+
+### `craft.lock has different hashes for …`
+
+```text
+error: failed to install ms@https://example.com/ms.tgz
+  caused by: craft.lock has different hashes for https://example.com/ms.tgz
+  hint: to accept the file as it is, run `craft update ms`
+```
+
+`craft.lock` is damaged, usually by a merge conflict that was resolved by hand. `unsupported or malformed integrity` means the same: craft can't read a tarball's hash. Restore `craft.lock` from git, or run the command in the hint to accept the current file.
+
+### `… is not in craft.lock`
+
+```text
+error: failed to install ms@^2.1.3 (required by debug@4.4.3)
+  caused by: ms@^2.1.3 is not in craft.lock; run `craft install` to update it
+```
+
+In a frozen install, `craft.lock` refers to a package it doesn't contain, usually after a merge conflict that was resolved by hand. Run `craft install` locally and commit the updated lockfile.
+
 ### `… is inside the workspace at …; remove it`
 
 A member of a [workspace](./workspaces) has its own `craft.lock`, usually from before it joined. Only the root's is used. Delete the member's.

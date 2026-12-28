@@ -11,8 +11,8 @@ Every package is downloaded once, checked against its integrity hash while it st
 ├── store/v1/
 │   ├── express@5.3.0-78ac17c20dd7/     <name>@<version>-<hash>
 │   ├── @types+node@22.10.0-c806…/      scopes use + for /
-│   ├── git-1a2b3c4d5e6f/               git: repository + commit
-│   └── tarball-6f5e4d3c2b1a/           tarballs, by content
+│   ├── git-1a2b3c4d5e6f…/              git: repository + commit
+│   └── tarball-6f5e4d3c2b1a…/          tarballs, by content
 ├── cache/metadata/                     registry responses
 └── dlx/                                craft dlx installs
 ```
@@ -87,7 +87,9 @@ After every install, `add`, `update` and `remove`, craft removes what the projec
 
 ## Skipping work
 
-craft records what it installed in `node_modules/.craft/state`. When `package.json`, `craft.lock` and that record agree, `craft install` prints `Already up to date` without reading the registry, typically in a few milliseconds. `file:` directories are the exception: they are copied again on every install, since their source may have changed.
+craft records what it installed in `node_modules/.craft/state`. When `package.json`, `craft.lock` and that record agree, `craft install` prints `Already up to date` without reading the registry, typically in a few milliseconds. `file:` directories are the exception: they are copied again on every install, since their source may have changed. A `file:` tarball is compared with its hash in `craft.lock`, so a rebuilt one is noticed.
+
+The first `craft install` after you upgrade craft may lay out `node_modules` once more. `craft.lock` doesn't change.
 
 ## The network
 
