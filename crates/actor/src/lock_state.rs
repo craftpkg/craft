@@ -40,6 +40,9 @@ pub(crate) struct InstallMode<'a> {
     pub workspace: &'a Workspace,
     pub policy: &'a ScriptPolicy,
     pub production: bool,
+    /// Whether peers that no longer fit were resolved again although craft.lock stays as it is. A
+    /// frozen install uses the recorded ones, so it can't take this one for its own.
+    pub refits_peers: bool,
     /// What a production install keeps although it is a dev dependency, as `<member>: <name>`.
     /// Not visible in craft.lock, which doesn't record a member's peers.
     pub kept_dev: Vec<String>,
@@ -101,13 +104,19 @@ pub(crate) async fn mark_installed(
     mode: &InstallMode<'_>,
 ) -> Result<()> {
     let marker = installed_state_path(context);
-    fsutil::write_if_changed(&marker, installed_state(lockfile, mode)?.as_bytes()).await?;
+    let state = installed_state(lockfile, mode, mode.refits_peers)?;
+    fsutil::write_if_changed(&marker, state.as_bytes()).await?;
     Ok(())
 }
 
 /// The lockfile plus the install mode: changing any of them means the next install has work.
-fn installed_state(lockfile: &Lockfile, mode: &InstallMode<'_>) -> Result<String> {
+fn installed_state(
+    lockfile: &Lockfile,
+    mode: &InstallMode<'_>,
+    refits_peers: bool,
+) -> Result<String> {
     let omitted = if mode.production { "omit: dev\n" } else { "" };
+    let peers = if refits_peers { "peers: refit\n" } else { "" };
     let kept: String = mode
         .kept_dev
         .iter()
@@ -115,7 +124,7 @@ fn installed_state(lockfile: &Lockfile, mode: &InstallMode<'_>) -> Result<String
         .collect();
     let bins = linked_member_bins(lockfile, mode.workspace);
     Ok(format!(
-        "{}{}\n{LAYOUT}{omitted}{kept}{bins}",
+        "{}{}\n{LAYOUT}{omitted}{peers}{kept}{bins}",
         lockfile.render()?,
         mode.policy.describe()
     ))
@@ -224,9 +233,13 @@ pub(crate) async fn is_marked_installed(
     }
 
     let marker = installed_state_path(context);
-    let installed = tokio::fs::read_to_string(&marker).await.ok();
-    let current = installed_state(lockfile, mode).ok();
-    installed.is_some() && installed == current
+    let Ok(installed) = tokio::fs::read_to_string(&marker).await else {
+        return false;
+    };
+    let is_state = |refits_peers: bool| {
+        installed_state(lockfile, mode, refits_peers).is_ok_and(|state| state == installed)
+    };
+    is_state(false) || (mode.refits_peers && is_state(true))
 }
 
 fn has_every_node_modules(workspace: &Workspace, production: bool) -> bool {
@@ -560,6 +573,7 @@ mod tests {
                 workspace: &workspace,
                 policy: &policy,
                 production: false,
+                refits_peers: false,
                 kept_dev: Vec::new(),
             };
             let lockfile = lockfile(&[(".", "*", member)]);
@@ -568,7 +582,7 @@ mod tests {
                 lockfile.render().unwrap(),
                 policy.describe()
             );
-            let state = installed_state(&lockfile, &mode).unwrap();
+            let state = installed_state(&lockfile, &mode, false).unwrap();
             state.strip_prefix(&without_bins).unwrap().to_string()
         };
 

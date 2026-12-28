@@ -20,12 +20,12 @@ pub struct LockPreferences {
     pins: HashMap<String, Pin>,
     /// What each locked package that isn't refreshed resolved its own dependencies to.
     recorded: HashMap<Release, RecordedDependencies>,
-    /// Every craft.lock key with its version, whatever the source.
-    versions: HashMap<String, String>,
+    /// Every locked package, whatever the source, by its craft.lock key.
+    packages: HashMap<String, ResolvedArtifact>,
     /// What each tarball that isn't refreshed must contain, by its [`address`].
     tarballs: HashMap<LockedSource, TarballAnswer>,
-    /// Every locked `file:` package, by its craft.lock key.
-    local_packages: HashMap<String, LocalPackage>,
+    /// Where craft.lock has each locked `file:` package, by its craft.lock key.
+    local_sources: HashMap<String, LockedSource>,
 }
 
 /// What craft.lock says about the contents of a tarball dependency.
@@ -64,12 +64,6 @@ pub struct RecordedDependencies {
 /// a local folder.
 pub type Release = (NodeId, String);
 
-#[derive(Debug)]
-struct LocalPackage {
-    artifact: ResolvedArtifact,
-    resolution: LockedSource,
-}
-
 /// A [`Release`] as craft.lock spells it: name, version and source.
 pub(crate) type LockedRelease<'l> = (&'l str, &'l str, &'l LockedSource);
 
@@ -91,34 +85,35 @@ struct LockedVersion {
 impl LockPreferences {
     /// `refreshed` packages answer only requests that name their key, and their own recorded
     /// dependencies are ignored. One package can have several keys, one per set of peers, so
-    /// refreshing any of them refreshes the package. `root` is the directory craft.lock is in.
-    pub fn from_lockfile(lockfile: &Lockfile, refreshed: &BTreeSet<String>, root: &Path) -> Self {
+    /// refreshing any of them refreshes the package. `installed` is the part of `lockfile` that is
+    /// being installed, which decides the peers nobody provides. `root` is the directory craft.lock
+    /// is in.
+    pub fn from_lockfile(
+        lockfile: &Lockfile,
+        installed: &Lockfile,
+        refreshed: &BTreeSet<String>,
+        root: &Path,
+    ) -> Self {
         let refreshed_releases: HashSet<_> = refreshed
             .iter()
             .filter_map(|key| lockfile.packages.get(key))
             .map(release)
             .collect();
 
-        let unprovided_peers = unprovided_peers(lockfile);
+        let unprovided_peers = unprovided_peers(installed);
         let mut preferences = Self::default();
         for (key, package) in &lockfile.packages {
-            preferences
-                .versions
-                .insert(key.clone(), package.version.clone());
             let artifact = locked_artifact(package, root);
-            if is_local(&artifact.source) {
-                let resolution = package.resolution.clone();
-                let local = LocalPackage {
-                    artifact,
-                    resolution,
-                };
-                preferences.local_packages.insert(key.clone(), local);
-            }
             let is_refreshed = refreshed_releases.contains(&release(package));
             if !is_refreshed {
                 let peers = unprovided_peers.get(&release(package));
-                preferences.record(package, peers, root);
+                preferences.record(own_release(&artifact), package, peers);
             }
+            if is_local(&artifact.source) {
+                let source = package.resolution.clone();
+                preferences.local_sources.insert(key.clone(), source);
+            }
+            preferences.packages.insert(key.clone(), artifact);
             let Some(pin) = Pin::from_locked(package) else {
                 continue;
             };
@@ -176,13 +171,12 @@ impl LockPreferences {
     /// Keys that differ only in peers record the same dependencies, so the first one stands for all.
     fn record(
         &mut self,
+        release: Release,
         package: &LockedPackage,
         peers: Option<&BTreeMap<&str, Vec<&str>>>,
-        root: &Path,
     ) {
-        let artifact = locked_artifact(package, root);
         self.recorded
-            .entry(own_release(&artifact))
+            .entry(release)
             .or_insert_with(|| RecordedDependencies {
                 dependencies: package
                     .dependencies
@@ -230,10 +224,10 @@ impl LockPreferences {
         let (LockUse::Pinned(key) | LockUse::Recorded(key)) = lock_use else {
             return own;
         };
-        self.local_packages
+        self.packages
             .get(key)
-            .filter(|local| is_same_apart_from_path(&local.artifact, artifact))
-            .map(|local| own_release(&local.artifact))
+            .filter(|locked| is_same_apart_from_path(locked, artifact))
+            .map(own_release)
             .filter(|elsewhere| self.recorded.contains_key(elsewhere))
             .unwrap_or(own)
     }
@@ -246,19 +240,25 @@ impl LockPreferences {
     /// Whether `lock_use` names a recorded package that has no entry of its own, as after merging
     /// craft.lock by hand.
     pub fn has_lost(&self, lock_use: &LockUse) -> bool {
-        matches!(lock_use, LockUse::Recorded(key) if !self.versions.contains_key(key))
+        matches!(lock_use, LockUse::Recorded(key) if !self.packages.contains_key(key))
     }
 
-    /// The distinct versions of the packages under `keys`, which are in descending order, lowest
-    /// first.
-    pub fn versions_of(&self, keys: &[String]) -> Vec<&str> {
-        let ascending = keys.iter().rev();
-        let mut versions: Vec<&str> = ascending
-            .filter_map(|key| self.versions.get(key))
-            .map(String::as_str)
-            .collect();
-        versions.dedup();
-        versions
+    /// The distinct packages under `keys`, which are in descending order, lowest version first, as
+    /// messages name them for the dependency `name`.
+    pub fn labels_of(&self, keys: &[String], name: &str) -> Vec<String> {
+        let mut labels = Vec::new();
+        for artifact in keys.iter().rev().filter_map(|key| self.packages.get(key)) {
+            let label = artifact.label_for(name);
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        labels
+    }
+
+    /// The dependency spec that asks for exactly the locked package under `key`.
+    pub fn exact_spec(&self, key: &str) -> Option<String> {
+        self.packages.get(key).map(ResolvedArtifact::exact_spec)
     }
 
     /// Whether the locked package under `key` is what `spec` asks for.
@@ -335,8 +335,8 @@ impl LockPreferences {
         else {
             return Ok(locked);
         };
-        match self.local_packages.get(key) {
-            Some(elsewhere) => self.tarball(lock_use, &elsewhere.resolution),
+        match self.local_sources.get(key) {
+            Some(elsewhere) => self.tarball(lock_use, elsewhere),
             None => Ok(locked),
         }
     }
@@ -525,7 +525,12 @@ mod tests {
     }
 
     fn preferences() -> LockPreferences {
-        LockPreferences::from_lockfile(&lockfile(), &BTreeSet::new(), Path::new("/work/app"))
+        LockPreferences::from_lockfile(
+            &lockfile(),
+            &lockfile(),
+            &BTreeSet::new(),
+            Path::new("/work/app"),
+        )
     }
 
     fn lockfile() -> Lockfile {
@@ -630,8 +635,12 @@ mod tests {
             commit: "def456".to_string(),
         };
         lockfile.packages.insert("lib@git2".to_string(), other);
-        let preferences =
-            LockPreferences::from_lockfile(&lockfile, &BTreeSet::new(), Path::new("/work/app"));
+        let preferences = LockPreferences::from_lockfile(
+            &lockfile,
+            &lockfile,
+            &BTreeSet::new(),
+            Path::new("/work/app"),
+        );
         let commit = |key: &str| preferences.git_commit(&recorded(key), "github:o/lib");
 
         assert_eq!(commit("lib@git"), Some("abc123"));
@@ -664,7 +673,7 @@ mod tests {
         };
         let recorded = |refreshed: &[&str], version: &str, dir: &str| {
             let refreshed = refreshed.iter().map(ToString::to_string).collect();
-            LockPreferences::from_lockfile(&lockfile, &refreshed, Path::new("/work/app"))
+            LockPreferences::from_lockfile(&lockfile, &lockfile, &refreshed, Path::new("/work/app"))
                 .recorded_dependencies(&own_release(&artifact(version, dir)))
                 .cloned()
         };
@@ -706,7 +715,7 @@ mod tests {
         let directory = |path: &str| artifact(ArtifactSource::Directory { path: at(path) });
         let release = |refreshed: &[&str], artifact: &ResolvedArtifact, lock_use: &LockUse| {
             let refreshed = refreshed.iter().map(ToString::to_string).collect();
-            LockPreferences::from_lockfile(&lockfile, &refreshed, Path::new("/work/app"))
+            LockPreferences::from_lockfile(&lockfile, &lockfile, &refreshed, Path::new("/work/app"))
                 .locked_release(artifact, lock_use)
         };
         let moved = directory("../../home/you/lib");
@@ -731,8 +740,12 @@ mod tests {
     #[test]
     fn test_refreshed_packages_only_answer_pins() {
         let refreshed = BTreeSet::from(["react@19.2.0".to_string(), "lib@git".to_string()]);
-        let preferences =
-            LockPreferences::from_lockfile(&lockfile(), &refreshed, Path::new("/work/app"));
+        let preferences = LockPreferences::from_lockfile(
+            &lockfile(),
+            &lockfile(),
+            &refreshed,
+            Path::new("/work/app"),
+        );
 
         assert_eq!(
             version(&preferences, &LockUse::Preferred, ">=18"),
@@ -782,8 +795,12 @@ mod tests {
             lockfile.packages.insert(key.to_string(), package);
         }
         let refreshed = BTreeSet::from(["new@url".to_string()]);
-        let mut preferences =
-            LockPreferences::from_lockfile(&lockfile, &refreshed, Path::new("/work/app"));
+        let mut preferences = LockPreferences::from_lockfile(
+            &lockfile,
+            &lockfile,
+            &refreshed,
+            Path::new("/work/app"),
+        );
         let ms = tarball("https://x.test/ms.tgz", None);
         let ms_hash = Ok(LockedTarball::Hash(Integrity::sha512_of(b"ms")));
 
@@ -830,8 +847,12 @@ mod tests {
             let package = LockedPackage::new("ms", "2.0.0", source);
             lockfile.packages.insert(key.to_string(), package);
         }
-        let preferences =
-            LockPreferences::from_lockfile(&lockfile, &BTreeSet::new(), Path::new("/work/app"));
+        let preferences = LockPreferences::from_lockfile(
+            &lockfile,
+            &lockfile,
+            &BTreeSet::new(),
+            Path::new("/work/app"),
+        );
         let hash = |contents: &[u8]| Ok(LockedTarball::Hash(Integrity::sha512_of(contents)));
         let answer = |lock_use: &LockUse, path: &str| preferences.local_tarball(lock_use, path);
         let elsewhere = "../../home/you/ms.tgz";
@@ -878,8 +899,13 @@ mod tests {
             }
             let answer = |refreshed: &[&str], lock_use: &LockUse| {
                 let refreshed = refreshed.iter().map(ToString::to_string).collect();
-                LockPreferences::from_lockfile(&lockfile, &refreshed, Path::new("/work/app"))
-                    .tarball(lock_use, &locked(None))
+                LockPreferences::from_lockfile(
+                    &lockfile,
+                    &lockfile,
+                    &refreshed,
+                    Path::new("/work/app"),
+                )
+                .tarball(lock_use, &locked(None))
             };
 
             assert_eq!(answer(&[], &pinned("ms@0")), expected);
@@ -905,8 +931,12 @@ mod tests {
             lockfile.packages.insert(key.to_string(), package);
         }
         let refreshed = BTreeSet::from(["new@1".to_string()]);
-        let mut preferences =
-            LockPreferences::from_lockfile(&lockfile, &refreshed, Path::new("/work/app"));
+        let mut preferences = LockPreferences::from_lockfile(
+            &lockfile,
+            &lockfile,
+            &refreshed,
+            Path::new("/work/app"),
+        );
 
         preferences.accept_new_tarballs();
 

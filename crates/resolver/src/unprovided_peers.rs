@@ -64,8 +64,8 @@ pub fn has_conflicting_peers(lockfile: &Lockfile) -> bool {
         .flat_map(BTreeMap::values)
         .any(|keys| {
             let packages = keys.iter().filter_map(|key| lockfile.packages.get(*key));
-            let versions: HashSet<_> = packages.map(|package| &package.version).collect();
-            versions.len() > 1
+            let releases: HashSet<_> = packages.map(release).collect();
+            releases.len() > 1
         })
 }
 
@@ -311,6 +311,21 @@ mod tests {
         );
 
         assert!(has_conflicting_peers(&lockfile));
+
+        // The same version from elsewhere is another package.
+        let core = |key: &str| lockfile.packages[key].clone();
+        let (older, newer) = (core("core@1.9.0"), core("core@1.10.0"));
+        for (resolution, is_conflicting) in [(&older, true), (&newer, false)] {
+            let mut same_version = lockfile.clone();
+            let package = LockedPackage {
+                resolution: resolution.resolution.clone(),
+                ..newer.clone()
+            };
+            same_version
+                .packages
+                .insert("core@1.9.0".to_string(), package);
+            assert_eq!(has_conflicting_peers(&same_version), is_conflicting);
+        }
 
         lockfile.packages.remove("core@1.9.0");
         assert_eq!(

@@ -46,9 +46,15 @@ impl Resolver {
 
     /// Answers requests from `lockfile` as their [`package::LockUse`] allows. The packages under
     /// the `refreshed` keys are not preferred for anything; they answer only requests that
-    /// name their key.
-    pub fn with_lockfile(mut self, lockfile: &Lockfile, refreshed: &BTreeSet<String>) -> Self {
-        self.locked = LockPreferences::from_lockfile(lockfile, refreshed, &self.context.root);
+    /// name their key. `installed` is the part of `lockfile` that is being installed.
+    pub fn with_lockfile(
+        mut self,
+        lockfile: &Lockfile,
+        installed: &Lockfile,
+        refreshed: &BTreeSet<String>,
+    ) -> Self {
+        let root = &self.context.root;
+        self.locked = LockPreferences::from_lockfile(lockfile, installed, refreshed, root);
         self
     }
 
@@ -95,7 +101,8 @@ impl Resolver {
     }
 
     /// `package`, a peer nobody provides, asking for the first of the recorded `keys` that fits it.
-    /// A frozen install asks for one without an entry first, which then fails.
+    /// A frozen install asks for one without an entry first, which then fails, and for exactly the
+    /// first one when none fits.
     pub fn with_recorded_peer(&self, package: InstallPackage, keys: &[String]) -> InstallPackage {
         let Ok(spec) = DependencySpec::parse(&package.name, package.version.as_deref()) else {
             return package;
@@ -105,22 +112,29 @@ impl Resolver {
             let is_reported = self.is_frozen && is_lost;
             is_reported || self.locked.fits(key, &spec)
         };
-        match keys.iter().find(answers) {
-            Some(key) => package.recorded(key),
+        if let Some(key) = keys.iter().find(answers) {
+            return package.recorded(key);
+        }
+        let first = keys.first().filter(|_| self.is_frozen);
+        let exact = first.and_then(|key| Some((key, self.locked.exact_spec(key)?)));
+        match exact {
+            Some((key, spec)) => {
+                InstallPackage::new(package.name, Some(spec), package.is_dev).recorded(key)
+            }
             None => package,
         }
     }
 
     /// The versions craft.lock has for a peer that `release` brings itself, lowest first, when a
     /// frozen install finds several: it installs one for all and can't correct craft.lock.
-    pub fn conflicting_peer_versions(&self, release: &Release, peer: &str) -> Vec<&str> {
+    pub fn conflicting_peer_versions(&self, release: &Release, peer: &str) -> Vec<String> {
         if !self.is_frozen {
             return Vec::new();
         }
         let recorded = self.locked.recorded_dependencies(release);
         let versions = recorded
             .and_then(|recorded| recorded.peers.get(peer))
-            .map(|keys| self.locked.versions_of(keys))
+            .map(|keys| self.locked.labels_of(keys, peer))
             .unwrap_or_default();
         if versions.len() > 1 {
             versions

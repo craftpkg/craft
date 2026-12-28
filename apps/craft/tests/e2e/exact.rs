@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use testkit::{MockRegistry, PackageFixture};
 
 use crate::common::{Project, block_on};
-use crate::random_trees::assert_matches_lockfile;
+use crate::random_trees::{assert_matches_lockfile, assert_production_matches_lockfile};
 
 const ORIGINAL_MS: &str = "module.exports = 'original';\n";
 const CHANGED_MS: &str = "module.exports = 'changed';\n";
@@ -287,6 +287,184 @@ fn an_install_settles_the_peers_left_by_a_remove() {
     let project = project_with_two_unprovided_peers(&registry, "1.1.0", false);
 
     assert_install_settles_the_lockfile(&project);
+}
+
+#[test]
+fn production_installs_keep_the_peers_that_dev_dependencies_provided() {
+    // The range `ui` accepts react 17.0.2 with, or not.
+    for range in [">=17", "^16.0.0"] {
+        let registry = MockRegistry::start();
+        publish_reacts(&registry);
+        registry
+            .publish(PackageFixture::new("ui", "1.0.0").peer_dependency("react", range))
+            .publish(PackageFixture::new("other", "1.0.0").dependency("react", "^18.0.0"));
+        let project = Project::new(
+            &registry,
+            json!({
+                "dependencies": { "ui": "^1.0.0", "other": "^1.0.0" },
+                "devDependencies": { "react": "^17.0.0" },
+            }),
+        );
+        project.craft().arg("install").assert().success();
+        assert_eq!(peer_of(&project, "ui", "react"), "17.0.2");
+        remove_installed_files(&project);
+
+        project
+            .craft()
+            .args(["install", "--frozen-lockfile", "--production"])
+            .assert()
+            .success()
+            .stderr(contains("several versions").not());
+
+        assert_eq!(peer_of(&project, "ui", "react"), "17.0.2", "{range}");
+        assert_eq!(peer_of(&project, "other", "react"), "18.2.0", "{range}");
+        assert_eq!(assert_production_matches_lockfile(&project), Ok(()));
+    }
+}
+
+#[test]
+fn a_frozen_production_install_corrects_the_peers_of_one_that_was_not() {
+    let registry = MockRegistry::start();
+    publish_reacts(&registry);
+    registry
+        .publish(PackageFixture::new("react", "16.0.0"))
+        .publish(PackageFixture::new("ui", "1.0.0").peer_dependency("react", "^16.0.0"));
+    let project = Project::new(
+        &registry,
+        json!({
+            "dependencies": { "ui": "^1.0.0" },
+            "devDependencies": { "react": "^17.0.0" },
+        }),
+    );
+    project.craft().arg("install").assert().success();
+    let plain = ["install", "--production"];
+    let frozen = ["install", "--production", "--frozen-lockfile"];
+
+    project.craft().args(plain).assert().success();
+    assert_eq!(peer_of(&project, "ui", "react"), "16.0.0");
+    assert_up_to_date(&project, &plain);
+
+    project.craft().args(frozen).assert().success();
+    assert_eq!(peer_of(&project, "ui", "react"), "17.0.2");
+    assert_up_to_date(&project, &frozen);
+    assert_up_to_date(&project, &plain);
+}
+
+/// Neither member's core is installed, so one is chosen for both. `craft install` wouldn't change
+/// craft.lock, which is right.
+#[test]
+fn production_installs_warn_about_peers_that_dev_dependencies_kept_apart() {
+    let registry = MockRegistry::start();
+    publish_plugin(&registry);
+    registry.publish(PackageFixture::new("core", "1.1.0"));
+    let member = |name: &str, core: &str| {
+        json!({
+            "name": name,
+            "dependencies": { "plugin": "^1.0.0" },
+            "devDependencies": { "core": core },
+        })
+    };
+    let project = Project::workspace(
+        &registry,
+        json!({ "name": "repo", "workspaces": ["packages/*"] }),
+        &[
+            ("packages/a", member("a", "1.0.0")),
+            ("packages/b", member("b", "1.1.0")),
+        ],
+    );
+    project.craft().arg("install").assert().success();
+
+    for _ in 0..2 {
+        project
+            .craft()
+            .args(["install", "--production", "--frozen-lockfile"])
+            .assert()
+            .success()
+            .stderr(contains(
+                "warning: craft.lock has several versions of peer core for plugin@1.0.0: \
+                 1.0.0, 1.1.0; installing 1.1.0 for all, add core to `dependencies` to choose one\n",
+            ));
+    }
+    assert_eq!(peer_in(&project, "packages/a", "plugin", "core"), "1.1.0");
+}
+
+#[test]
+fn frozen_installs_keep_an_out_of_range_peer_left_by_a_remove() {
+    let registry = MockRegistry::start();
+    publish_reacts(&registry);
+    registry.publish(PackageFixture::new("ui2", "1.0.0").peer_dependency("react", "^16.0.0"));
+    let project = Project::new(
+        &registry,
+        json!({ "dependencies": { "ui2": "^1.0.0", "react": "^17.0.0" } }),
+    );
+    project.craft().arg("install").assert().success();
+    project.craft().args(["remove", "react"]).assert().success();
+
+    project
+        .craft()
+        .arg("ci")
+        .assert()
+        .success()
+        .stderr(contains("wants peer react@^16.0.0 but gets 17.0.2"));
+
+    assert_eq!(peer_of(&project, "ui2", "react"), "17.0.2");
+    assert_eq!(assert_matches_lockfile(&project), Ok(()));
+}
+
+/// Such a version isn't in any registry range, so only its key leads to it.
+#[test]
+fn frozen_installs_keep_a_peer_that_came_from_elsewhere() {
+    let registry = MockRegistry::start();
+    publish_reacts(&registry);
+    registry
+        .publish(PackageFixture::new("preact", "10.0.0"))
+        .publish(PackageFixture::new("ui", "1.0.0").peer_dependency("react", ">=17"))
+        .publish(PackageFixture::new("other", "1.0.0").dependency("react", "^18.0.0"));
+    let url = registry.tarball_url("react", "17.0.2");
+    for (specifier, version) in [
+        (url.as_str(), "17.0.2"),
+        ("npm:preact@^10.0.0", "10.0.0"),
+        ("file:./react", "17.5.0"),
+    ] {
+        let project = Project::new(
+            &registry,
+            json!({
+                "dependencies": { "ui": "^1.0.0", "other": "^1.0.0" },
+                "devDependencies": { "react": specifier },
+            }),
+        );
+        project.write_file(
+            "react/package.json",
+            &json!({ "name": "react", "version": "17.5.0" }).to_string(),
+        );
+        project.craft().arg("install").assert().success();
+        remove_installed_files(&project);
+
+        project
+            .craft()
+            .args(["install", "--frozen-lockfile", "--production"])
+            .assert()
+            .success();
+
+        assert_eq!(peer_of(&project, "ui", "react"), version, "{specifier}");
+        assert_eq!(assert_production_matches_lockfile(&project), Ok(()));
+    }
+}
+
+#[test]
+fn frozen_installs_fail_when_a_recorded_peer_is_missing() {
+    let registry = MockRegistry::start();
+    publish_plugin(&registry);
+    let project = Project::new(&registry, json!({ "dependencies": { "plugin": "^1.0.0" } }));
+    project.craft().arg("install").assert().success();
+    remove_locked_package(&project, "core@1.0.0");
+
+    project
+        .craft()
+        .arg("ci")
+        .assert()
+        .failure()
+        .stderr(contains("core@^1.0.0 is not in craft.lock"));
 }
 
 #[test]
@@ -1613,6 +1791,12 @@ fn publish_plugin(registry: &MockRegistry) {
     registry
         .publish(PackageFixture::new("core", "1.0.0"))
         .publish(PackageFixture::new("plugin", "1.0.0").peer_dependency("core", "^1.0.0"));
+}
+
+fn publish_reacts(registry: &MockRegistry) {
+    for version in ["17.0.2", "18.2.0"] {
+        registry.publish(PackageFixture::new("react", version));
+    }
 }
 
 /// The version of `ms` that `package`, a dependency of the project, loads.

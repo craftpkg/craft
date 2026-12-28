@@ -59,18 +59,38 @@ impl ResolvedArtifact {
     /// Registry versions are identified by version; every other source by where it came from,
     /// since two local copies or URLs can share a version and still differ.
     pub fn node_id(&self) -> NodeId {
+        let location = self.location();
+        NodeId::new(&self.name, location.as_deref().unwrap_or(&self.version))
+    }
+
+    /// The dependency spec that asks for exactly this package.
+    pub fn exact_spec(&self) -> String {
+        self.location()
+            .unwrap_or_else(|| format!("npm:{}@{}", self.name, self.version))
+    }
+
+    /// How messages tell it apart from others that a dependency called `name` could be: by its
+    /// version if it is the registry package of that name, else by its id.
+    pub fn label_for(&self, name: &str) -> String {
+        let is_from_registry = self.location().is_none();
+        let is_namesake = is_from_registry && self.name == name;
+        if is_namesake {
+            self.version.clone()
+        } else {
+            self.node_id().to_string()
+        }
+    }
+
+    /// Where a package that isn't from a registry came from.
+    fn location(&self) -> Option<String> {
         match &self.source {
-            ArtifactSource::Registry { .. } => NodeId::new(&self.name, &self.version),
-            ArtifactSource::Tarball { url } => NodeId::new(&self.name, url),
+            ArtifactSource::Registry { .. } => None,
+            ArtifactSource::Tarball { url } => Some(url.clone()),
             ArtifactSource::LocalTarball { path } | ArtifactSource::Directory { path } => {
-                NodeId::new(&self.name, &format!("file:{}", path.display()))
+                Some(format!("file:{}", path.display()))
             }
-            ArtifactSource::Link { path } => {
-                NodeId::new(&self.name, &format!("link:{}", path.display()))
-            }
-            ArtifactSource::Git { url, sha } => {
-                NodeId::new(&self.name, &format!("git+{url}#{sha}"))
-            }
+            ArtifactSource::Link { path } => Some(format!("link:{}", path.display())),
+            ArtifactSource::Git { url, sha } => Some(format!("git+{url}#{sha}")),
         }
     }
 
@@ -227,6 +247,51 @@ mod tests {
             link.node_id().to_string(),
             "local-lib@link:/app/libs/local-lib"
         );
+    }
+
+    #[test]
+    fn test_exact_specs_and_labels_tell_packages_apart() {
+        let cases = [
+            (
+                ArtifactSource::Registry {
+                    tarball_url: String::new(),
+                },
+                "npm:local-lib@0.1.0",
+                "0.1.0",
+            ),
+            (
+                ArtifactSource::Git {
+                    url: "https://x.test/lib.git".to_string(),
+                    sha: "abc123".to_string(),
+                },
+                "git+https://x.test/lib.git#abc123",
+                "local-lib@git+https://x.test/lib.git#abc123",
+            ),
+            (
+                ArtifactSource::Tarball {
+                    url: "https://x.test/lib.tgz".to_string(),
+                },
+                "https://x.test/lib.tgz",
+                "local-lib@https://x.test/lib.tgz",
+            ),
+            (
+                ArtifactSource::Link {
+                    path: "/app/lib".into(),
+                },
+                "link:/app/lib",
+                "local-lib@link:/app/lib",
+            ),
+        ];
+        for (source, spec, label) in cases {
+            let artifact = artifact(source);
+            assert_eq!(artifact.exact_spec(), spec);
+            assert_eq!(artifact.label_for("local-lib"), label);
+        }
+
+        let registry = artifact(ArtifactSource::Registry {
+            tarball_url: String::new(),
+        });
+        assert_eq!(registry.label_for("alias"), "local-lib@0.1.0");
     }
 
     #[test]

@@ -6,20 +6,23 @@ use testkit::{MockRegistry, PackageFixture};
 
 use crate::common::Project;
 
+const SEEDS: u64 = 100;
 const PACKAGE_COUNT: usize = 8;
 const MEMBERS: [&str; 2] = ["packages/a", "packages/b"];
+const PRODUCTION: [&str; 3] = ["install", "--production", "--frozen-lockfile"];
+const CONFLICTING_PEERS: &str = "several versions of peer";
 
 /// craft doesn't compare what it installed with craft.lock, so these trees stand in for that.
 /// Even seeds are single projects.
 #[test]
 fn projects_install_exactly_what_is_locked() {
-    check_seeds((0..40).step_by(2));
+    check_seeds((0..SEEDS).step_by(2));
 }
 
 /// Odd seeds are workspaces.
 #[test]
 fn workspaces_install_exactly_what_is_locked() {
-    check_seeds((1..40).step_by(2));
+    check_seeds((1..SEEDS).step_by(2));
 }
 
 fn check_seeds(seeds: impl Iterator<Item = u64>) {
@@ -38,13 +41,13 @@ fn check_seed(seed: u64) -> Result<(), String> {
     publish_all(&registry, "1.0.0", &mut random);
     let is_workspace = seed % 2 == 1;
     let importers: &[&str] = if is_workspace { &MEMBERS } else { &["."] };
-    let direct: Vec<Vec<String>> = importers.iter().map(|_| random.direct()).collect();
+    let direct: Vec<Direct> = importers.iter().map(|_| random.direct()).collect();
     let project = create_project(&registry, importers, &direct);
     run(&project, ".", &["install"])?;
 
     publish_all(&registry, "1.1.0", &mut random);
     let changed = random.below(importers.len());
-    let added = random.package_outside(&direct[changed]);
+    let added = random.package_outside(&direct[changed].all());
     run(&project, importers[changed], &["add", &added])?;
     publish_all(&registry, "1.2.0", &mut random);
 
@@ -54,7 +57,7 @@ fn check_seed(seed: u64) -> Result<(), String> {
         let stderr = run(&project, ".", &[command])?;
 
         // Only `craft remove` leaves several.
-        if stderr.contains("several versions of peer") {
+        if stderr.contains(CONFLICTING_PEERS) {
             return Err(format!("craft {command} warned: {stderr}"));
         }
         if project.read_file("craft.lock") != locked {
@@ -62,20 +65,41 @@ fn check_seed(seed: u64) -> Result<(), String> {
         }
         assert_matches_lockfile(&project).map_err(|error| format!("craft {command}: {error}"))?;
     }
-    Ok(())
+
+    remove_node_modules(&project, importers);
+    let stderr = run(&project, ".", &PRODUCTION)?;
+    // Dev dependencies can provide a peer in one place only, which leaves several without them.
+    if stderr.contains(CONFLICTING_PEERS) {
+        return Ok(());
+    }
+    assert_production_matches_lockfile(&project)
+        .map_err(|error| format!("craft {}: {error}", PRODUCTION.join(" ")))
 }
 
-fn create_project(registry: &MockRegistry, importers: &[&str], direct: &[Vec<String>]) -> Project {
+/// What an importer depends on itself.
+struct Direct {
+    dependencies: Vec<String>,
+    dev_dependencies: Vec<String>,
+}
+
+impl Direct {
+    fn all(&self) -> Vec<String> {
+        [self.dependencies.as_slice(), &self.dev_dependencies].concat()
+    }
+}
+
+fn create_project(registry: &MockRegistry, importers: &[&str], direct: &[Direct]) -> Project {
     let manifests: Vec<(&str, Value)> = importers
         .iter()
         .zip(direct)
-        .map(|(dir, packages)| {
-            let dependencies: Map<String, Value> = packages
-                .iter()
-                .map(|name| (name.clone(), json!("^1.0.0")))
-                .collect();
+        .map(|(dir, direct)| {
             let name = dir.rsplit('/').next().unwrap_or(dir).replace('.', "app");
-            (*dir, json!({ "name": name, "dependencies": dependencies }))
+            let manifest = json!({
+                "name": name,
+                "dependencies": specifiers(&direct.dependencies),
+                "devDependencies": specifiers(&direct.dev_dependencies),
+            });
+            (*dir, manifest)
         })
         .collect();
     match manifests.as_slice() {
@@ -88,6 +112,13 @@ fn create_project(registry: &MockRegistry, importers: &[&str], direct: &[Vec<Str
     }
 }
 
+fn specifiers(packages: &[String]) -> Map<String, Value> {
+    packages
+        .iter()
+        .map(|name| (name.clone(), json!("^1.0.0")))
+        .collect()
+}
+
 /// Publishes every package at `version`. Each links only to later ones, so there are no cycles.
 fn publish_all(registry: &MockRegistry, version: &str, random: &mut Random) {
     for index in 0..PACKAGE_COUNT {
@@ -96,8 +127,8 @@ fn publish_all(registry: &MockRegistry, version: &str, random: &mut Random) {
         for _ in 0..random.below(4) {
             let later = PACKAGE_COUNT - index - 1;
             let target = index + 1 + random.below(later.max(1));
-            let kind = random.below(3);
-            let range = ["^1.0.0", "1.0.0"][random.below(2)];
+            let kind = random.below(5);
+            let range = ["^1.0.0", "1.0.0", version][random.below(3)];
             let is_new_link = target < PACKAGE_COUNT && linked.insert(target);
             if !is_new_link {
                 continue;
@@ -138,16 +169,22 @@ fn remove_node_modules(project: &Project, importers: &[&str]) {
 /// Follows every package in craft.lock on disk, from each importer down, and compares its name,
 /// its version and which packages are linked beside it.
 pub fn assert_matches_lockfile(project: &Project) -> Result<(), String> {
+    let sections = ["dependencies", "devDependencies", "optionalDependencies"];
+    assert_sections_match_lockfile(project, &sections)
+}
+
+/// [`assert_matches_lockfile`] for what is installed without `devDependencies`.
+pub fn assert_production_matches_lockfile(project: &Project) -> Result<(), String> {
+    assert_sections_match_lockfile(project, &["dependencies", "optionalDependencies"])
+}
+
+fn assert_sections_match_lockfile(project: &Project, sections: &[&str]) -> Result<(), String> {
     let lock: Value =
         serde_json::from_str(&project.read_file("craft.lock")).expect("craft.lock is valid JSON");
     let mut pending: Vec<(PathBuf, String)> = Vec::new();
     for (dir, importer) in lock["importers"].as_object().expect("importers") {
         let node_modules = project.path().join(dir).join("node_modules");
-        let direct = links(
-            importer,
-            &["dependencies", "optionalDependencies"],
-            |entry| &entry["version"],
-        );
+        let direct = links(importer, sections, |entry| &entry["version"]);
         for (name, key) in direct {
             pending.push((real_path(&node_modules.join(name))?, key));
         }
@@ -240,13 +277,18 @@ impl Random {
         usize::try_from((self.0 >> 32) % limit).expect("below a small limit")
     }
 
-    /// Two or three packages.
-    fn direct(&mut self) -> Vec<String> {
+    /// Two or three packages, and up to two for development.
+    fn direct(&mut self) -> Direct {
         let mut packages = Vec::new();
-        for _ in 0..2 + self.below(2) {
+        let count = 2 + self.below(2);
+        for _ in 0..count + self.below(3) {
             packages.push(self.package_outside(&packages));
         }
-        packages
+        let dev_dependencies = packages.split_off(count);
+        Direct {
+            dependencies: packages,
+            dev_dependencies,
+        }
     }
 
     fn package_outside(&mut self, taken: &[String]) -> String {

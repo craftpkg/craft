@@ -52,6 +52,7 @@ impl Actor<RemoveActorPayload> for RemovePackageActor {
             workspace: &active.workspace,
             policy: &policy,
             production: false,
+            refits_peers: false,
             kept_dev: Vec::new(),
         };
         let was_current = match &lockfile {

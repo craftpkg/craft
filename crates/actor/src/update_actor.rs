@@ -140,6 +140,7 @@ impl Actor<UpdatePayload> for UpdateActor {
             workspace: &active.workspace,
             policy: &policy,
             production: false,
+            refits_peers: false,
             kept_dev: Vec::new(),
         };
         let installed_lockfile = if is_manifest_changed {

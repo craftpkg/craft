@@ -12,6 +12,7 @@ use package::{
 use resolver::{
     ArtifactSource, DependencyKind, Edge, EdgeTarget, GraphImporter, NodeId, PeerDependency,
     RecordedDependencies, Release, ResolutionGraph, ResolvedArtifact, ResolvedNode, Resolver,
+    has_conflicting_peers,
 };
 
 use super::peers::resolve_peers;
@@ -44,6 +45,9 @@ pub struct InstallPipe {
     importers: Vec<ImporterRequest>,
     context: Context,
     resolver: Resolver,
+    /// Whether only the dependencies left out keep the versions of a peer apart. craft.lock is right
+    /// then, and `craft install` wouldn't change it.
+    has_omitted_providers: bool,
     // One slot per distinct request, lock use included; it holds the node that request resolved to.
     requests: Mutex<HashMap<String, RequestSlot>>,
     // Walks already started, so each version is downloaded and walked once.
@@ -59,6 +63,7 @@ impl InstallPipe {
             importers,
             context: context.clone(),
             resolver: Resolver::new(context),
+            has_omitted_providers: false,
             requests: Mutex::new(HashMap::new()),
             claimed_walks: Mutex::new(HashSet::new()),
             walked: Mutex::new(BTreeMap::new()),
@@ -73,13 +78,16 @@ impl InstallPipe {
         refreshed: &BTreeSet<String>,
     ) -> Self {
         if let Some(lockfile) = lockfile {
+            let installed = installed_part(lockfile, &self.importers);
+            let is_partial = installed != *lockfile;
+            self.has_omitted_providers = is_partial && !has_conflicting_peers(lockfile);
             let requested = self
                 .importers
                 .iter()
                 .flat_map(|importer| &importer.packages);
             self.resolver = self
                 .resolver
-                .with_lockfile(lockfile, refreshed)
+                .with_lockfile(lockfile, &installed, refreshed)
                 .accepting_fresh(requested);
         }
         self
@@ -335,14 +343,19 @@ impl InstallPipe {
                 let Some((_, installed)) = installed.filter(|_| !versions.is_empty()) else {
                     continue;
                 };
+                let hint = if self.has_omitted_providers {
+                    format!("add {} to `dependencies` to choose one", peer.name)
+                } else {
+                    "run `craft install` to update it".to_string()
+                };
                 self.context.reporter.warn(format!(
                     "craft.lock has several versions of peer {} for {}@{}: {}; installing {} for \
-                     all, run `craft install` to update it",
+                     all, {hint}",
                     peer.name,
                     artifact.name,
                     artifact.version,
                     versions.join(", "),
-                    installed.artifact.version
+                    installed.artifact.label_for(&peer.name)
                 ));
             }
         }
@@ -511,6 +524,21 @@ impl Pipeline<ResolutionGraph> for InstallPipe {
         }
         Ok(resolved.graph)
     }
+}
+
+/// The part of `lockfile` that installing for `importers` needs, without the dev dependencies that a
+/// production install leaves out.
+pub fn installed_part(lockfile: &Lockfile, importers: &[ImporterRequest]) -> Lockfile {
+    let requested: HashSet<(&str, &str)> = importers
+        .iter()
+        .flat_map(|importer| {
+            let packages = importer.packages.iter();
+            packages.map(|package| (importer.id.as_str(), package.name.as_str()))
+        })
+        .collect();
+    let mut installed = lockfile.clone();
+    installed.retain_dependencies(|importer, name| requested.contains(&(importer, name)));
+    installed
 }
 
 /// One walk per package: the first of those with a locked release at another path, else its own,

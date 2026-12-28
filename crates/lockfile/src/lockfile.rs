@@ -231,6 +231,21 @@ impl Lockfile {
         self.reachable(importers.filter(|importer| !importer.lists(name)))
     }
 
+    /// Keeps the importers' own dependencies for which `is_kept`, given the importer and the name,
+    /// is true, and the packages they lead to.
+    pub fn retain_dependencies(&mut self, is_kept: impl Fn(&str, &str) -> bool) {
+        for (id, importer) in &mut self.importers {
+            for section in [
+                &mut importer.dependencies,
+                &mut importer.dev_dependencies,
+                &mut importer.optional_dependencies,
+            ] {
+                section.retain(|name, _| is_kept(id, name));
+            }
+        }
+        self.prune_unreachable();
+    }
+
     fn prune_unreachable(&mut self) {
         let reachable = self.reachable(self.importers.values());
         self.packages.retain(|key, _| reachable.contains(key));
@@ -513,6 +528,26 @@ mod tests {
         assert_eq!(lockfile.packages.len(), 2);
         assert!(lockfile.remove_dependency(ROOT_IMPORTER, "ui"));
         assert!(lockfile.packages.is_empty());
+    }
+
+    #[test]
+    fn test_retaining_dependencies_prunes_what_only_the_others_needed() {
+        let mut lockfile = sample();
+        let link = LockedDependency {
+            specifier: "workspace:*".to_string(),
+            version: "workspace:packages/core".to_string(),
+        };
+        let importer = lockfile.importers.get_mut(ROOT_IMPORTER).unwrap();
+        importer.dev_dependencies.insert("core".to_string(), link);
+
+        lockfile.retain_dependencies(|importer, _| importer == ROOT_IMPORTER);
+        assert_eq!(lockfile.packages.len(), 1);
+
+        lockfile.retain_dependencies(|_, name| name == "core");
+        assert!(lockfile.packages.is_empty());
+        let importer = &lockfile.importers[ROOT_IMPORTER];
+        assert!(importer.dependencies.is_empty());
+        assert_eq!(importer.dev_dependencies.len(), 1);
     }
 
     #[tokio::test]
