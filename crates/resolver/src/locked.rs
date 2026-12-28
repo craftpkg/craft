@@ -33,6 +33,8 @@ pub enum LockedTarball {
     Unlocked,
     WithoutHash,
     Hash(Integrity),
+    /// The file with this hash if it is at hand, else whatever the server has.
+    HashOrNew(Integrity),
 }
 
 /// Why craft.lock can't say what a tarball must contain.
@@ -123,9 +125,15 @@ impl LockPreferences {
         self.tarballs.remove(&address(source));
     }
 
-    /// [`Self::unlock_tarball`] for all of them.
-    pub fn unlock_all_tarballs(&mut self) {
-        self.tarballs.clear();
+    /// Accepts new contents for every tarball that is still locked, but only where the locked ones
+    /// would have to be downloaded.
+    pub fn accept_new_tarballs(&mut self) {
+        self.tarballs.retain(|_, locked| locked.is_ok());
+        for locked in self.tarballs.values_mut() {
+            if let Ok(LockedTarball::Hash(hash)) = locked {
+                *locked = Ok(LockedTarball::HashOrNew(hash.clone()));
+            }
+        }
     }
 
     fn lock_tarballs(&mut self, lockfile: &Lockfile) {
@@ -734,6 +742,39 @@ mod tests {
                 Ok(LockedTarball::Unlocked)
             );
             assert_eq!(answer(&[], &LockUse::Fresh), Ok(LockedTarball::Unlocked));
+        }
+    }
+
+    #[test]
+    fn test_accepting_new_tarballs_still_prefers_the_locked_hash() {
+        let mut lockfile = Lockfile::default();
+        for (key, source) in [
+            ("ms@1", tarball("https://x.test/ms.tgz", Some(b"ms"))),
+            ("old@1", tarball("https://x.test/old.tgz", None)),
+            ("torn@1", tarball("https://x.test/torn.tgz", Some(b"one"))),
+            ("torn@2", tarball("https://x.test/torn.tgz", Some(b"two"))),
+            ("new@1", tarball("https://x.test/new.tgz", Some(b"new"))),
+        ] {
+            let package = LockedPackage::new("ms", "2.0.0", source);
+            lockfile.packages.insert(key.to_string(), package);
+        }
+        let refreshed = BTreeSet::from(["new@1".to_string()]);
+        let mut preferences =
+            LockPreferences::from_lockfile(&lockfile, &refreshed, Path::new("/work/app"));
+
+        preferences.accept_new_tarballs();
+
+        let answer = |url: &str| preferences.tarball(&LockUse::Preferred, &tarball(url, None));
+        assert_eq!(
+            answer("https://x.test/ms.tgz"),
+            Ok(LockedTarball::HashOrNew(Integrity::sha512_of(b"ms")))
+        );
+        assert_eq!(
+            answer("https://x.test/old.tgz"),
+            Ok(LockedTarball::WithoutHash)
+        );
+        for url in ["https://x.test/torn.tgz", "https://x.test/new.tgz"] {
+            assert_eq!(answer(url), Ok(LockedTarball::Unlocked), "{url}");
         }
     }
 

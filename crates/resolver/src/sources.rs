@@ -89,8 +89,12 @@ pub(crate) async fn fetch_remote_tarball(
     locked: &LockedTarball,
 ) -> Result<RemoteTarball> {
     let expected = match locked {
-        LockedTarball::Hash(expected) => Some(expected),
+        LockedTarball::Hash(expected) | LockedTarball::HashOrNew(expected) => Some(expected),
         LockedTarball::Unlocked | LockedTarball::WithoutHash => None,
+    };
+    let required = match locked {
+        LockedTarball::Hash(expected) => Some(expected),
+        LockedTarball::HashOrNew(_) | LockedTarball::Unlocked | LockedTarball::WithoutHash => None,
     };
     if let Some(expected) = expected {
         let is_stored = tarball_entry(context, expected).exists();
@@ -102,19 +106,21 @@ pub(crate) async fn fetch_remote_tarball(
     let cache_dir = context.store_dir();
     fsutil::ensure_dir(&cache_dir).await?;
     let kept_path = cache_dir.join(format!("tarball-url-{}.tgz", short_hash(url)));
-    let wants_new_contents =
-        *locked == LockedTarball::Unlocked && network_mode == NetworkMode::Online;
-    let earlier = if wants_new_contents {
-        None
-    } else {
-        read_if_exists(&kept_path).await?
+    let accepts_any_kept = match locked {
+        LockedTarball::Hash(_) => false,
+        LockedTarball::WithoutHash => true,
+        LockedTarball::Unlocked | LockedTarball::HashOrNew(_) => {
+            network_mode != NetworkMode::Online
+        }
     };
-    let matching =
-        earlier.filter(|bytes| expected.is_none_or(|expected| expected.verify(bytes).is_ok()));
+    let kept = read_if_exists(&kept_path).await?.filter(|bytes| {
+        let matches = expected.is_some_and(|expected| expected.verify(bytes).is_ok());
+        matches || accepts_any_kept
+    });
 
-    let bytes = match matching {
+    let bytes = match kept {
         Some(bytes) => bytes,
-        None => match download_and_keep(network, url, &kept_path, expected).await {
+        None => match download_and_keep(network, url, &kept_path, required).await {
             Ok(bytes) => bytes,
             Err(error) => {
                 let Some(IntegrityError::Mismatch { expected, actual }) = error.downcast_ref()

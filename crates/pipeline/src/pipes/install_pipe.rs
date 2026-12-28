@@ -79,7 +79,8 @@ impl InstallPipe {
         self
     }
 
-    /// Lets every tarball in the lockfile have new contents, whichever importer needs it.
+    /// Lets every tarball in the lockfile have new contents, whichever importer needs it. Those that
+    /// aren't refreshed or asked for afresh keep the locked ones where that needs no download.
     pub fn accepting_new_tarballs(mut self) -> Self {
         self.resolver = self.resolver.accepting_new_tarballs();
         self

@@ -612,23 +612,139 @@ fn the_hints_lead_out_of_changed_tarballs_in_two_members() {
 }
 
 #[test]
-fn the_hint_leads_out_of_a_changed_tarball_that_another_member_locked() {
+fn the_hints_lead_out_after_an_update_that_kept_a_stored_tarball() {
     let registry = MockRegistry::start();
-    let url = registry.tarball_url("ms", "2.0.0");
     publish_tarballs(&registry, "original");
-    registry
-        .publish(PackageFixture::new("a", "1.0.0").dependency("ms", &url))
-        .publish(PackageFixture::new("b", "1.0.0").dependency("ms", &url));
-    let project = workspace_with(&registry, json!({}), json!({ "a": "^1.0.0" }));
+    let project = workspace_with(
+        &registry,
+        json!({ "ms": registry.tarball_url("ms", "2.0.0") }),
+        json!({ "foo": registry.tarball_url("foo", "1.0.0") }),
+    );
     publish_tarballs(&registry, "changed");
+
+    assert!(follow_hints(&project, "ci").is_empty());
+    project
+        .craft_in("packages/x")
+        .arg("update")
+        .assert()
+        .success();
+    assert!(follow_hints(&project, "ci").is_empty());
+    for (dir, name, contents) in [
+        ("packages/x", "ms", "changed"),
+        ("packages/y", "foo", "original"),
+    ] {
+        assert_eq!(project.require_from(dir, name), Ok(json!(contents)));
+    }
+
+    // As on another machine, without the old file.
     remove_installed_files(&project);
-    let x = json!({ "name": "x", "dependencies": { "b": "^1.0.0" } });
-    project.write_file("packages/x/package.json", &x.to_string());
-
-    let followed = follow_hints(&project, "install");
-
-    assert_eq!(followed, ["update in packages/x"]);
+    assert_eq!(follow_hints(&project, "ci"), ["update foo in packages/y"]);
     project.craft().arg("ci").assert().success();
+}
+
+#[test]
+fn the_hint_leads_out_of_a_changed_tarball_that_another_member_locked() {
+    for has_old_files in [false, true] {
+        let registry = MockRegistry::start();
+        let url = registry.tarball_url("ms", "2.0.0");
+        publish_tarballs(&registry, "original");
+        registry
+            .publish(PackageFixture::new("a", "1.0.0").dependency("ms", &url))
+            .publish(PackageFixture::new("b", "1.0.0").dependency("ms", &url));
+        let project = workspace_with(&registry, json!({}), json!({ "a": "^1.0.0" }));
+        publish_tarballs(&registry, "changed");
+        if !has_old_files {
+            remove_installed_files(&project);
+        }
+        let x = json!({ "name": "x", "dependencies": { "b": "^1.0.0" } });
+        project.write_file("packages/x/package.json", &x.to_string());
+
+        let followed = follow_hints(&project, "install");
+
+        let expected: &[&str] = if has_old_files {
+            &[]
+        } else {
+            &["update in packages/x"]
+        };
+        assert_eq!(followed, expected);
+        project.craft().arg("ci").assert().success();
+    }
+}
+
+#[test]
+fn updating_a_member_uses_the_stored_tarballs_of_others() {
+    for section in ["optionalDependencies", "dependencies"] {
+        let registry = MockRegistry::start();
+        let url = registry.tarball_url("gone", "1.0.0");
+        registry.publish(PackageFixture::new("gone", "1.0.0"));
+        let project = Project::workspace(
+            &registry,
+            json!({ "name": "repo", "workspaces": ["packages/*"] }),
+            &[
+                ("packages/x", json!({ "name": "x" })),
+                (
+                    "packages/y",
+                    json!({ "name": "y", section: { "gone": url } }),
+                ),
+            ],
+        );
+        project.craft().arg("install").assert().success();
+        let lockfile = project.read_file("craft.lock");
+        registry.remove_tarball("gone", "1.0.0");
+
+        project
+            .craft_in("packages/x")
+            .arg("update")
+            .assert()
+            .success()
+            .stderr(contains("skipping").not());
+
+        assert_eq!(project.read_file("craft.lock"), lockfile);
+        project.craft().arg("ci").assert().success();
+    }
+}
+
+#[test]
+fn updating_a_member_does_not_download_the_stored_tarballs_of_others() {
+    let registry = MockRegistry::start();
+    let foo = registry.tarball_url("foo", "1.0.0");
+    publish_tarballs(&registry, "original");
+    let project = workspace_with(&registry, json!({}), json!({ "foo": foo }));
+    let lockfile = project.read_file("craft.lock");
+    publish_tarballs(&registry, "changed");
+    let requests = registry.requested_paths().len();
+
+    project
+        .craft_in("packages/x")
+        .arg("update")
+        .assert()
+        .success()
+        .stdout(contains("new contents").not());
+
+    assert_eq!(project.read_file("craft.lock"), lockfile);
+    let is_foo = |path: &String| foo.ends_with(path.as_str());
+    assert!(!registry.requested_paths()[requests..].iter().any(is_foo));
+}
+
+#[test]
+fn removing_a_package_reports_no_new_contents() {
+    let registry = MockRegistry::start();
+    let project = project_with_tarball(&registry, &["ms", "a"]);
+    registry.publish(PackageFixture::new("z", "1.0.0"));
+    project.craft().args(["add", "z"]).assert().success();
+    let url = registry.tarball_url("ms", "2.0.0");
+    let mut lock = lockfile(&project);
+    let mut other = lock["packages"][format!("ms@{url}")].clone();
+    other["resolution"]["integrity"] = json!("sha512-b3RoZXI=");
+    lock["packages"][format!("aaa@{url}")] = other;
+    project.write_file("craft.lock", &lock.to_string());
+
+    project
+        .craft()
+        .args(["remove", "z"])
+        .assert()
+        .success()
+        .stdout(contains("- z 1.0.0").and(contains("new contents").not()));
 }
 
 #[test]
@@ -683,6 +799,7 @@ fn updating_a_member_accepts_only_the_contents_of_other_members_tarballs() {
     );
     publish_tarballs(&registry, "changed");
     registry.publish(PackageFixture::new("lib", "1.1.0"));
+    remove_installed_files(&project);
 
     project
         .craft_in("packages/x")

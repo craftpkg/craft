@@ -24,7 +24,7 @@ pub struct UpdatePayload {
 
 /// Re-resolves dependencies without their locked versions: within their specifiers, or to
 /// `latest` with the specifier rewritten in the same style. Links to other packages of the
-/// workspace stay as they are. Without names, the tarballs of other members get new contents too:
+/// workspace stay as they are. Without names, a tarball of another member may get new contents too:
 /// one that craft.lock refuses would fail the update of any member.
 pub struct UpdateActor {
     context: Context,

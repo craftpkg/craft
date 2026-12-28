@@ -69,9 +69,10 @@ impl Resolver {
         self
     }
 
-    /// Lets every tarball in craft.lock have new contents.
+    /// Lets every tarball in craft.lock have new contents. Those that aren't refreshed or asked for
+    /// afresh keep the locked ones where that needs no download.
     pub fn accepting_new_tarballs(mut self) -> Self {
-        self.locked.unlock_all_tarballs();
+        self.locked.accept_new_tarballs();
         self
     }
 

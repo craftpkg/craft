@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use contract::Context;
@@ -58,31 +58,44 @@ fn importer_changes(before: Option<&Lockfile>, after: &Lockfile, importer: &str)
         .collect()
 }
 
-/// A tarball that craft.lock had no hash for isn't known to have changed.
+/// Each package is compared with its own old hash, as craft.lock can have conflicting ones for an
+/// address; one that is new there with all of them. A tarball that had no hash isn't known to have
+/// changed.
 fn content_changes(before: &Lockfile, after: &Lockfile) -> BTreeSet<String> {
-    let mut old_hashes: HashMap<&str, BTreeSet<&str>> = HashMap::new();
-    for (_, address, hash) in hashed_tarballs(before) {
-        old_hashes.entry(address).or_default().insert(hash);
+    let old_tarballs: Vec<_> = hashed_tarballs(before).collect();
+    let mut changed: BTreeMap<&str, &str> = BTreeMap::new();
+    for tarball in hashed_tarballs(after) {
+        let same_address = || {
+            let old = old_tarballs.iter();
+            old.filter(|old| old.address == tarball.address)
+        };
+        let own = same_address().find(|old| old.key == tarball.key);
+        let is_changed = match own {
+            Some(own) => own.hash != tarball.hash,
+            None => same_address().any(|old| old.hash != tarball.hash),
+        };
+        if is_changed {
+            changed.insert(tarball.address, tarball.name);
+        }
     }
-    let names: BTreeMap<&str, &str> = hashed_tarballs(after)
-        .filter(|(_, address, hash)| {
-            let old = old_hashes.get(address);
-            old.is_some_and(|old| old.iter().any(|old| old != hash))
-        })
-        .map(|(name, address, _)| (address, name))
-        .collect();
-    names
+    changed
         .into_iter()
         .map(|(address, name)| format!("new contents: {name} ({address})"))
         .collect()
 }
 
-/// The name, address and hash of each tarball dependency that has a hash.
-fn hashed_tarballs(lockfile: &Lockfile) -> impl Iterator<Item = (&str, &str, &str)> {
+struct HashedTarball<'l> {
+    key: &'l str,
+    name: &'l str,
+    address: &'l str,
+    hash: &'l str,
+}
+
+fn hashed_tarballs(lockfile: &Lockfile) -> impl Iterator<Item = HashedTarball<'_>> {
     lockfile
         .packages
-        .values()
-        .filter_map(|package| match &package.resolution {
+        .iter()
+        .filter_map(|(key, package)| match &package.resolution {
             LockedSource::Tarball {
                 url: address,
                 integrity,
@@ -90,11 +103,12 @@ fn hashed_tarballs(lockfile: &Lockfile) -> impl Iterator<Item = (&str, &str, &st
             | LockedSource::LocalTarball {
                 path: address,
                 integrity,
-            } => Some((
-                package.name.as_str(),
-                address.as_str(),
-                integrity.as_deref()?,
-            )),
+            } => Some(HashedTarball {
+                key,
+                name: &package.name,
+                address,
+                hash: integrity.as_deref()?,
+            }),
             _ => None,
         })
 }
@@ -172,15 +186,17 @@ mod tests {
     use super::*;
     use lockfile::LockedPackage;
 
+    /// Tarballs as `(key, url, hash)`, the key starting with the package's name.
     fn lockfile(tarballs: &[(&str, &str, Option<&str>)]) -> Lockfile {
         let mut lockfile = Lockfile::default();
-        for (index, (name, url, integrity)) in tarballs.iter().enumerate() {
+        for (key, url, integrity) in tarballs {
             let source = LockedSource::Tarball {
                 url: url.to_string(),
                 integrity: integrity.map(str::to_string),
             };
+            let name = key.split('@').next().unwrap();
             let package = LockedPackage::new(name, "1.0.0", source);
-            lockfile.packages.insert(format!("{index}"), package);
+            lockfile.packages.insert(key.to_string(), package);
         }
         lockfile
     }
@@ -188,34 +204,40 @@ mod tests {
     #[test]
     fn test_reports_each_tarball_with_another_hash_once() {
         let before = lockfile(&[
-            ("same", "u/same", Some("sha512-a")),
-            ("ms", "u/ms", Some("sha512-a")),
-            ("ms", "u/ms", Some("sha512-a")),
-            ("foo", "u/foo", Some("sha512-a")),
-            ("unhashed", "u/unhashed", None),
-            ("torn", "u/torn", Some("sha512-a")),
-            ("torn", "u/torn", Some("sha512-b")),
-            ("gone", "u/gone", Some("sha512-a")),
+            ("same@1", "u/same", Some("sha512-a")),
+            ("ms@1", "u/ms", Some("sha512-a")),
+            ("ms@1_peer@1", "u/ms", Some("sha512-a")),
+            ("foo@1", "u/foo", Some("sha512-a")),
+            ("unhashed@1", "u/unhashed", None),
+            ("gone@1", "u/gone", Some("sha512-a")),
         ]);
         let after = lockfile(&[
-            ("same", "u/same", Some("sha512-a")),
-            ("ms", "u/ms", Some("sha512-b")),
-            ("ms", "u/ms", Some("sha512-b")),
-            ("foo", "u/foo", Some("sha512-b")),
-            ("unhashed", "u/unhashed", Some("sha512-b")),
-            ("torn", "u/torn", Some("sha512-b")),
-            ("new", "u/new", Some("sha512-a")),
+            ("same@1_peer@1", "u/same", Some("sha512-a")),
+            ("ms@1", "u/ms", Some("sha512-b")),
+            ("ms@1_peer@2", "u/ms", Some("sha512-b")),
+            ("foo@1", "u/foo", Some("sha512-b")),
+            ("unhashed@1", "u/unhashed", Some("sha512-b")),
+            ("new@1", "u/new", Some("sha512-a")),
         ]);
 
         let lines: Vec<String> = content_changes(&before, &after).into_iter().collect();
 
         assert_eq!(
             lines,
-            [
-                "new contents: foo (u/foo)",
-                "new contents: ms (u/ms)",
-                "new contents: torn (u/torn)",
-            ]
+            ["new contents: foo (u/foo)", "new contents: ms (u/ms)"]
         );
+    }
+
+    #[test]
+    fn test_of_conflicting_hashes_only_a_replaced_one_is_reported() {
+        let ms = ("ms@1", "u/ms", Some("sha512-a"));
+        let other = ("aaa@1", "u/ms", Some("sha512-b"));
+        let before = lockfile(&[ms, other]);
+        let changes = |after: &[_]| content_changes(&before, &lockfile(after)).len();
+
+        assert_eq!(changes(&[ms, other]), 0);
+        assert_eq!(changes(&[ms]), 0);
+        assert_eq!(changes(&[("ms@1", "u/ms", Some("sha512-b"))]), 1);
+        assert_eq!(changes(&[("ms@1_peer@1", "u/ms", Some("sha512-b"))]), 1);
     }
 }
