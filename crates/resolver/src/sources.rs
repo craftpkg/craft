@@ -109,9 +109,8 @@ pub(crate) async fn fetch_remote_tarball(
     let accepts_any_kept = match locked {
         LockedTarball::Hash(_) => false,
         LockedTarball::WithoutHash => true,
-        LockedTarball::Unlocked | LockedTarball::HashOrNew(_) => {
-            network_mode != NetworkMode::Online
-        }
+        LockedTarball::Unlocked => network_mode != NetworkMode::Online,
+        LockedTarball::HashOrNew(_) => network_mode == NetworkMode::Offline,
     };
     let kept = read_if_exists(&kept_path).await?.filter(|bytes| {
         let matches = expected.is_some_and(|expected| expected.verify(bytes).is_ok());

@@ -437,15 +437,8 @@ fn an_older_download_from_another_project_is_replaced() {
 fn an_earlier_download_that_does_not_match_is_downloaded_again() {
     let registry = MockRegistry::start();
     let project = project_with_tarball(&registry, &["ms"]);
-    for entry in project.store_entries() {
-        let path = project.store_dir().join(&entry);
-        if path.is_dir() {
-            std::fs::remove_dir_all(&path).expect("remove store entry");
-        } else {
-            let other = PackageFixture::new("ms", "2.0.0").file("index.js", CHANGED_MS);
-            std::fs::write(&path, other.tarball()).expect("replace the download");
-        }
-    }
+    let other = PackageFixture::new("ms", "2.0.0").file("index.js", CHANGED_MS);
+    replace_downloads(&project, &other);
 
     project.craft().arg("ci").assert().success();
 
@@ -724,6 +717,32 @@ fn updating_a_member_does_not_download_the_stored_tarballs_of_others() {
     assert_eq!(project.read_file("craft.lock"), lockfile);
     let is_foo = |path: &String| foo.ends_with(path.as_str());
     assert!(!registry.requested_paths()[requests..].iter().any(is_foo));
+}
+
+#[test]
+fn updating_a_member_replaces_the_locked_tarballs_of_others_only_offline() {
+    for (flag, contents) in [("--prefer-offline", "original"), ("--offline", "changed")] {
+        let registry = MockRegistry::start();
+        publish_tarballs(&registry, "original");
+        let project = workspace_with(
+            &registry,
+            json!({}),
+            json!({ "foo": registry.tarball_url("foo", "1.0.0") }),
+        );
+        let other = PackageFixture::new("foo", "1.0.0").file("index.js", CHANGED_MS);
+        replace_downloads(&project, &other);
+
+        project
+            .craft_in("packages/x")
+            .args(["update", flag])
+            .assert()
+            .success();
+
+        assert_eq!(
+            project.require_from("packages/y", "foo"),
+            Ok(json!(contents))
+        );
+    }
 }
 
 #[test]
@@ -1022,6 +1041,18 @@ fn replaced_tarball(registry: &MockRegistry, dependency: &str) -> Project {
 fn remove_installed_files(project: &Project) {
     std::fs::remove_dir_all(project.store_dir()).expect("remove the store");
     std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
+}
+
+/// Empties the store except for the kept downloads, which become the tarball of `other`.
+fn replace_downloads(project: &Project, other: &PackageFixture) {
+    for entry in project.store_entries() {
+        let path = project.store_dir().join(&entry);
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).expect("remove store entry");
+        } else {
+            std::fs::write(&path, other.tarball()).expect("replace the download");
+        }
+    }
 }
 
 /// Publishes `ms` and `foo`, both exporting `contents`.
