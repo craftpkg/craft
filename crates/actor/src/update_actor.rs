@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use contract::{Actor, Context, Pipeline, Result};
+use contract::{Actor, Context, LockfileError, Pipeline, Result, UpdateHint};
 use lockfile::Lockfile;
 use package::{DependencySpec, InstallPackage, ProjectManifest, VersionRequirement, validate_name};
 use pipeline::{InstallPipe, LinkerPipe};
@@ -24,7 +24,8 @@ pub struct UpdatePayload {
 
 /// Re-resolves dependencies without their locked versions: within their specifiers, or to
 /// `latest` with the specifier rewritten in the same style. Links to other packages of the
-/// workspace stay as they are.
+/// workspace stay as they are. Without names, a tarball of another member may get new contents too:
+/// one that craft.lock refuses would fail the update of any member.
 pub struct UpdateActor {
     context: Context,
     payload: UpdatePayload,
@@ -89,10 +90,15 @@ impl Actor<UpdatePayload> for UpdateActor {
             .map_or_else(BTreeSet::new, |lockfile| {
                 lockfile.reachable_from(&active.target)
             });
-        let graph = InstallPipe::new(&self.context, &active.workspace, importers)
-            .with_lockfile(lockfile.as_ref(), &refreshed)
+        let mut pipe = InstallPipe::new(&self.context, &active.workspace, importers)
+            .with_lockfile(lockfile.as_ref(), &refreshed);
+        if updates_everything {
+            pipe = pipe.accepting_new_tarballs();
+        }
+        let graph = pipe
             .into_graph()
-            .await?;
+            .await
+            .map_err(suggest_updating_everything)?;
         LinkerPipe::new(&self.context, graph.clone()).run().await?;
         let policy = script_policy(active.root_manifest()?, false);
         run_install_scripts(&self.context, graph.clone(), &active, &policy, false).await?;
@@ -134,6 +140,7 @@ impl Actor<UpdatePayload> for UpdateActor {
             workspace: &active.workspace,
             policy: &policy,
             production: false,
+            refits_peers: false,
             kept_dev: Vec::new(),
         };
         let installed_lockfile = if is_manifest_changed {
@@ -173,6 +180,17 @@ impl UpdateActor {
         }
         .without_lock()
     }
+}
+
+/// Names lead from one refused tarball to the next, and the members back to each other.
+fn suggest_updating_everything(mut error: anyhow::Error) -> anyhow::Error {
+    let hint = error
+        .downcast_mut()
+        .and_then(LockfileError::update_hint_mut);
+    if let Some(hint) = hint {
+        *hint = UpdateHint::everything();
+    }
+    error
 }
 
 /// The `declared` dependencies of the target that link to a member, with its directory. One with

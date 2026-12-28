@@ -1,7 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use resolver::{ArtifactSource, NodeId, ResolvedArtifact, path_segment, short_hash};
+use resolver::{ArtifactSource, NodeId, ResolvedArtifact, full_hash, path_segment, short_hash};
 
 pub const VIRTUAL_STORE_DIR: &str = ".craft";
 /// The hidden hoisting directory inside the virtual store; never a package entry itself.
@@ -14,6 +14,8 @@ const BUILT_MARKER: &str = ".built";
 /// Longer entry names are truncated and suffixed with a hash, as pnpm does, to stay well under
 /// filesystem name limits.
 const MAX_ENTRY_NAME_LENGTH: usize = 120;
+/// Hex characters of the hash in a tarball's entry name, which vouches for its contents.
+const CONTENTS_HASH_LENGTH: usize = 32;
 
 /// The `node_modules/.craft` of the project or workspace root: one directory per resolved
 /// package, holding the package itself plus links to its dependencies.
@@ -76,20 +78,31 @@ pub async fn forget_installed_state(root_node_modules: &Path) -> io::Result<()> 
 
 /// The instance id for registry packages — `<name>@<version>`, plus `_<peer>@<version>` for
 /// each resolved peer — with `/` escaped (`@scope/x` → `@scope+x`); other sources are told apart
-/// by a hash of their id.
+/// by a hash of their id. That of a tarball includes its contents, so new ones replace the entry.
 pub(crate) fn entry_name(node_id: &NodeId, artifact: &ResolvedArtifact) -> String {
     let name = path_segment(&artifact.name);
     let source_hash = || short_hash(&node_id.to_string());
     let entry = match &artifact.source {
         ArtifactSource::Registry { .. } => path_segment(node_id.as_str()),
-        ArtifactSource::Tarball { .. } => format!("{name}@tarball+{}", source_hash()),
-        ArtifactSource::LocalTarball { .. } | ArtifactSource::Directory { .. } => {
-            format!("{name}@file+{}", source_hash())
-        }
+        ArtifactSource::Tarball { .. } => tarball_entry(&name, "tarball", node_id, artifact),
+        ArtifactSource::LocalTarball { .. } => tarball_entry(&name, "file", node_id, artifact),
+        ArtifactSource::Directory { .. } => format!("{name}@file+{}", source_hash()),
         ArtifactSource::Git { .. } => format!("{name}@git+{}", source_hash()),
         ArtifactSource::Link { .. } => format!("{name}@link+{}", source_hash()),
     };
     truncate(entry)
+}
+
+/// Short enough already: a long name loses characters, never the hash.
+fn tarball_entry(name: &str, kind: &str, node_id: &NodeId, artifact: &ResolvedArtifact) -> String {
+    let integrity = artifact.integrity.as_ref().map(ToString::to_string);
+    let hash = full_hash(&format!("{node_id} {}", integrity.unwrap_or_default()));
+    let suffix = format!("@{kind}+{}", &hash[..CONTENTS_HASH_LENGTH]);
+    let kept: String = name
+        .chars()
+        .take(MAX_ENTRY_NAME_LENGTH - suffix.len())
+        .collect();
+    format!("{kept}{suffix}")
 }
 
 fn truncate(entry: String) -> String {
@@ -107,6 +120,7 @@ fn truncate(entry: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use network::Integrity;
 
     fn artifact(name: &str, source: ArtifactSource) -> ResolvedArtifact {
         ResolvedArtifact {
@@ -169,6 +183,51 @@ mod tests {
             store.package_dir(&id, &link),
             PathBuf::from("/app/libs/local")
         );
+    }
+
+    #[test]
+    fn test_tarball_entries_change_with_their_contents() {
+        let url = "https://example.com/ms.tgz";
+        let sources = [
+            ArtifactSource::Tarball {
+                url: url.to_string(),
+            },
+            ArtifactSource::LocalTarball {
+                path: "/app/ms.tgz".into(),
+            },
+        ];
+        for source in sources {
+            let entry = |id: &NodeId, contents: &[u8]| {
+                let mut tarball = artifact("ms", source.clone());
+                tarball.integrity = Some(Integrity::sha512_of(contents));
+                entry_name(id, &tarball)
+            };
+            let id = artifact("ms", source.clone()).node_id();
+            let with_peer = id.with_peers([&NodeId::new("react", "19.2.0")]);
+
+            assert_eq!(entry(&id, b"old"), entry(&id, b"old"));
+            assert_ne!(entry(&id, b"old"), entry(&id, b"new"));
+            assert_ne!(entry(&id, b"old"), entry(&with_peer, b"old"));
+        }
+    }
+
+    #[test]
+    fn test_tarball_entries_keep_32_characters_of_their_hash() {
+        for name in ["ms".to_string(), "x".repeat(200)] {
+            let mut tarball = artifact(
+                &name,
+                ArtifactSource::Tarball {
+                    url: "https://example.com/ms.tgz".to_string(),
+                },
+            );
+            tarball.integrity = Some(Integrity::sha512_of(b"ms"));
+
+            let entry = entry_name(&tarball.node_id(), &tarball);
+
+            let (_, hash) = entry.split_once("@tarball+").unwrap();
+            assert_eq!(hash.len(), 32, "{entry}");
+            assert!(entry.len() <= MAX_ENTRY_NAME_LENGTH, "{entry}");
+        }
     }
 
     #[test]

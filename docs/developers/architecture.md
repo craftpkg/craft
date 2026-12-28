@@ -28,7 +28,7 @@ crates/
 ## An install, step by step
 
 1. **`InstallActor`** discovers the workspace, reads every member's `package.json` and the root's `craft.lock`, and stops early with `Already up to date` when the installed state matches.
-2. **`InstallPipe`** resolves every dependency into a `ResolutionGraph` of importers, nodes (`name@version`) and edges. An importer is a package of the workspace, keyed by its folder; a single project is a workspace with one importer, `.`. Registry requests share one packument fetch per name; locked versions are preferred; local and git sources are materialized while resolving, since their metadata comes from their own `package.json`.
+2. **`InstallPipe`** resolves every dependency into a `ResolutionGraph` of importers, nodes (`name@version`) and edges. An importer is a package of the workspace, keyed by its folder; a single project is a workspace with one importer, `.`. Registry requests share one packument fetch per name; locked versions are preferred, and a locked package's own dependencies get exactly the versions recorded for it; local and git sources are materialized while resolving, since their metadata comes from their own `package.json`.
 3. **The peer pass** rewrites the graph so each package instance knows its resolved peers (`ui@1.0.0_react@19.2.0`). Peers come from the importer that leads to the package, so two members can use different versions.
 4. **`fetch`** downloads and extracts missing registry packages into the global store.
 5. **`LinkerPipe`** imports store entries into the root's `node_modules/.craft`, links each importer's dependencies, hoists, links bins, and prunes.

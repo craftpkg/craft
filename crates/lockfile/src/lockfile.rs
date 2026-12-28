@@ -45,6 +45,20 @@ pub struct LockedDependency {
     pub version: String,
 }
 
+impl Importer {
+    /// Its dependencies of every kind.
+    pub fn all_dependencies(&self) -> impl Iterator<Item = (&String, &LockedDependency)> {
+        self.dependencies
+            .iter()
+            .chain(&self.dev_dependencies)
+            .chain(&self.optional_dependencies)
+    }
+
+    fn lists(&self, name: &str) -> bool {
+        self.all_dependencies().any(|(listed, _)| listed == name)
+    }
+}
+
 impl LockedDependency {
     /// The importer a local link points to: `workspace:packages/ui` → `packages/ui`.
     pub fn local_dir(&self) -> Option<&str> {
@@ -211,6 +225,27 @@ impl Lockfile {
         self.reachable(self.importer(importer))
     }
 
+    /// The keys of every package that importers without a dependency called `name` lead to.
+    pub fn reachable_without(&self, name: &str) -> BTreeSet<String> {
+        let importers = self.importers.values();
+        self.reachable(importers.filter(|importer| !importer.lists(name)))
+    }
+
+    /// Keeps the importers' own dependencies for which `is_kept`, given the importer and the name,
+    /// is true, and the packages they lead to.
+    pub fn retain_dependencies(&mut self, is_kept: impl Fn(&str, &str) -> bool) {
+        for (id, importer) in &mut self.importers {
+            for section in [
+                &mut importer.dependencies,
+                &mut importer.dev_dependencies,
+                &mut importer.optional_dependencies,
+            ] {
+                section.retain(|name, _| is_kept(id, name));
+            }
+        }
+        self.prune_unreachable();
+    }
+
     fn prune_unreachable(&mut self) {
         let reachable = self.reachable(self.importers.values());
         self.packages.retain(|key, _| reachable.contains(key));
@@ -223,14 +258,8 @@ impl Lockfile {
         let mut reachable = BTreeSet::new();
         let mut pending: Vec<&String> = importers
             .into_iter()
-            .flat_map(|importer| {
-                importer
-                    .dependencies
-                    .values()
-                    .chain(importer.dev_dependencies.values())
-                    .chain(importer.optional_dependencies.values())
-            })
-            .map(|dependency| &dependency.version)
+            .flat_map(Importer::all_dependencies)
+            .map(|(_, dependency)| &dependency.version)
             .collect();
         while let Some(key) = pending.pop() {
             let Some(package) = self.packages.get(key) else {
@@ -499,6 +528,26 @@ mod tests {
         assert_eq!(lockfile.packages.len(), 2);
         assert!(lockfile.remove_dependency(ROOT_IMPORTER, "ui"));
         assert!(lockfile.packages.is_empty());
+    }
+
+    #[test]
+    fn test_retaining_dependencies_prunes_what_only_the_others_needed() {
+        let mut lockfile = sample();
+        let link = LockedDependency {
+            specifier: "workspace:*".to_string(),
+            version: "workspace:packages/core".to_string(),
+        };
+        let importer = lockfile.importers.get_mut(ROOT_IMPORTER).unwrap();
+        importer.dev_dependencies.insert("core".to_string(), link);
+
+        lockfile.retain_dependencies(|importer, _| importer == ROOT_IMPORTER);
+        assert_eq!(lockfile.packages.len(), 1);
+
+        lockfile.retain_dependencies(|_, name| name == "core");
+        assert!(lockfile.packages.is_empty());
+        let importer = &lockfile.importers[ROOT_IMPORTER];
+        assert!(importer.dependencies.is_empty());
+        assert_eq!(importer.dev_dependencies.len(), 1);
     }
 
     #[tokio::test]

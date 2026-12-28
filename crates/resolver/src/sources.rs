@@ -1,13 +1,19 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, anyhow, bail};
-use contract::{Context, PackageError, Result};
+use contract::{
+    Context, IntegrityError, LockfileError, NetworkMode, PackageError, Result, UpdateHint,
+};
+use lockfile::{LockedSource, Lockfile};
 use network::{Integrity, Network};
 use package::{PackageJson, PlatformConstraints};
 use tarball::gzip::unzip;
 
 use crate::git::{GitSpec, checkout, is_commit, resolve_commit};
-use crate::resolved_artifact::{git_package_dir, short_hash};
+use crate::locked::LockedTarball;
+use crate::resolved_artifact::{git_package_dir, short_hash, store_entry};
 use crate::{ArtifactSource, ResolvedArtifact};
 
 const COPY_EXCLUDED: [&str; 2] = ["node_modules", ".git"];
@@ -51,55 +57,95 @@ pub(crate) async fn resolve_link(
     )
 }
 
-/// `file:<tarball>`: extracted into the cache by content hash, so an unchanged file is reused.
+/// `file:<tarball>`: extracted into the cache by content hash, so an unchanged file is reused. It
+/// must match `required`, the hash in craft.lock, if there is one.
 pub(crate) async fn resolve_local_tarball(
     context: &Context,
     requested_name: Option<&str>,
     path: PathBuf,
+    required: Option<&Integrity>,
 ) -> Result<ResolvedArtifact> {
     let bytes = tokio::fs::read(&path)
         .await
         .with_context(|| format!("failed to read {}", path.display()))?;
-    let integrity = Integrity::sha512_of(&bytes);
-    extract(
-        context,
-        requested_name,
-        ArtifactSource::LocalTarball { path: path.clone() },
-        integrity,
-        &path,
-    )
-    .await
+    if let Some(required) = required {
+        required.verify(&bytes).map_err(local_tarball_changed)?;
+    }
+    let integrity = store_tarball(context, &bytes)
+        .await
+        .with_context(|| format!("failed to extract {}", path.display()))?;
+    let source = ArtifactSource::LocalTarball { path };
+    stored_tarball(context, requested_name, source, integrity).await
 }
 
-/// A tarball URL: downloaded once per URL, then extracted by content hash.
-pub(crate) async fn resolve_remote_tarball(
+/// What became of a tarball URL, the same for every dependency on it.
+#[derive(Debug, Clone)]
+pub(crate) enum RemoteTarball {
+    /// Extracted into the store under this hash.
+    Stored(Integrity),
+    /// The server's file isn't the locked one.
+    Changed { expected: String, actual: String },
+}
+
+/// Puts the tarball at `url` in the store, from an earlier download where `locked` allows it. The
+/// download is kept per URL and shared with other projects, which may have locked another version
+/// of the file.
+pub(crate) async fn fetch_remote_tarball(
     context: &Context,
     network: &Network,
-    requested_name: Option<&str>,
+    network_mode: NetworkMode,
     url: &str,
-) -> Result<ResolvedArtifact> {
-    let cache_dir = context.store_dir();
-    fsutil::ensure_dir(&cache_dir).await?;
-    let tarball_path = cache_dir.join(format!("tarball-url-{}.tgz", short_hash(url)));
-    if !tarball_path.exists() {
-        network
-            .download(url, tarball_path.clone(), None)
-            .await
-            .with_context(|| format!("failed to download {url}"))?;
+    locked: &LockedTarball,
+) -> Result<RemoteTarball> {
+    let expected = match locked {
+        LockedTarball::Hash(expected) | LockedTarball::HashOrNew(expected) => Some(expected),
+        LockedTarball::Unlocked | LockedTarball::WithoutHash => None,
+    };
+    let required = match locked {
+        LockedTarball::Hash(expected) => Some(expected),
+        LockedTarball::HashOrNew(_) | LockedTarball::Unlocked | LockedTarball::WithoutHash => None,
+    };
+    if let Some(expected) = expected {
+        let is_stored = tarball_entry(context, expected).exists();
+        if is_stored {
+            return Ok(RemoteTarball::Stored(expected.clone()));
+        }
     }
 
-    let bytes = tokio::fs::read(&tarball_path).await?;
-    let integrity = Integrity::sha512_of(&bytes);
-    extract(
-        context,
-        requested_name,
-        ArtifactSource::Tarball {
-            url: url.to_string(),
+    let cache_dir = context.store_dir();
+    fsutil::ensure_dir(&cache_dir).await?;
+    let kept_path = cache_dir.join(format!("tarball-url-{}.tgz", short_hash(url)));
+    let accepts_any_kept = match locked {
+        LockedTarball::Hash(_) => false,
+        LockedTarball::WithoutHash => true,
+        LockedTarball::Unlocked => network_mode != NetworkMode::Online,
+        LockedTarball::HashOrNew(_) => network_mode == NetworkMode::Offline,
+    };
+    let kept = read_if_exists(&kept_path).await?.filter(|bytes| {
+        let matches = expected.is_some_and(|expected| expected.verify(bytes).is_ok());
+        matches || accepts_any_kept
+    });
+
+    let bytes = match kept {
+        Some(bytes) => bytes,
+        None => match download_and_keep(network, url, &kept_path, required).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let Some(IntegrityError::Mismatch { expected, actual }) = error.downcast_ref()
+                else {
+                    return Err(error.context(format!("failed to download {url}")));
+                };
+                return Ok(RemoteTarball::Changed {
+                    expected: expected.clone(),
+                    actual: actual.clone(),
+                });
+            }
         },
-        integrity,
-        &tarball_path,
-    )
-    .await
+    };
+    let integrity = store_tarball(context, &bytes)
+        .await
+        .with_context(|| format!("failed to extract {url}"))?;
+    Ok(RemoteTarball::Stored(integrity))
 }
 
 /// A git dependency, pinned to `locked_commit` or else to the commit its committish names. Hosted
@@ -157,6 +203,39 @@ pub fn resolve_path(base_dir: &Path, path: &str) -> PathBuf {
     fsutil::normalize_lexically(&joined)
 }
 
+/// `path` as craft.lock has it: relative to `root`, the directory craft.lock is in, and with `/` on
+/// every platform.
+pub fn root_relative(path: &Path, root: &Path) -> String {
+    fsutil::relative_target(&root.join("package.json"), path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Whether every local tarball in `lockfile`, which is in `root`, exists and matches its hash. One
+/// without a hash doesn't, as it could have changed.
+pub async fn local_tarballs_match(lockfile: &Lockfile, root: &Path) -> bool {
+    let mut hashes_by_path: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for package in lockfile.packages.values() {
+        let LockedSource::LocalTarball { path, integrity } = &package.resolution else {
+            continue;
+        };
+        let Some(integrity) = integrity else {
+            return false;
+        };
+        hashes_by_path.entry(path).or_default().insert(integrity);
+    }
+    for (path, hashes) in hashes_by_path {
+        let path = fsutil::normalize_lexically(&root.join(path));
+        let Ok(bytes) = tokio::fs::read(&path).await else {
+            return false;
+        };
+        if !hashes.iter().all(|hash| matches_hash(&bytes, hash)) {
+            return false;
+        }
+    }
+    true
+}
+
 async fn download_tarball(
     context: &Context,
     network: &Network,
@@ -192,21 +271,78 @@ async fn check_out_into(
     Ok(())
 }
 
-async fn extract(
+/// Reads the download before publishing it at `kept_path`, where another process may replace it
+/// at any time.
+async fn download_and_keep(
+    network: &Network,
+    url: &str,
+    kept_path: &Path,
+    integrity: Option<&Integrity>,
+) -> Result<Vec<u8>> {
+    let cache_dir = kept_path.parent().unwrap_or(Path::new("."));
+    let download = tempfile::NamedTempFile::new_in(cache_dir)?.into_temp_path();
+    network
+        .download(url, download.to_path_buf(), integrity)
+        .await?;
+    let bytes = tokio::fs::read(&download).await?;
+    if let Err(error) = download.persist(kept_path) {
+        debug::warning!("Not keeping the download of {url}: {error}");
+    }
+    Ok(bytes)
+}
+
+/// Extracts a tarball into the entry named by its hash. It is extracted from a private copy, as
+/// the file it was read from may have changed since.
+async fn store_tarball(context: &Context, bytes: &[u8]) -> Result<Integrity> {
+    let integrity = Integrity::sha512_of(bytes);
+    let package_dir = tarball_entry(context, &integrity);
+    if !package_dir.exists() {
+        let cache_dir = context.store_dir();
+        fsutil::ensure_dir(&cache_dir).await?;
+        let copy = tempfile::NamedTempFile::new_in(&cache_dir)?.into_temp_path();
+        tokio::fs::write(&copy, bytes).await?;
+        unzip(copy.to_path_buf(), package_dir).await?;
+    }
+    Ok(integrity)
+}
+
+/// The package in the store entry named by `integrity`.
+pub(crate) async fn stored_tarball(
     context: &Context,
     requested_name: Option<&str>,
     source: ArtifactSource,
     integrity: Integrity,
-    tarball: &Path,
 ) -> Result<ResolvedArtifact> {
-    let package_dir =
-        crate::resolved_artifact::store_entry(context, "tarball", &integrity.to_string());
-    if !package_dir.exists() {
-        unzip(tarball.to_path_buf(), package_dir.clone()).await?;
-    }
-
-    let manifest = read_manifest(&package_dir).await?;
+    let manifest = read_manifest(&tarball_entry(context, &integrity)).await?;
     artifact_from(manifest, requested_name, source, Some(integrity))
+}
+
+fn matches_hash(bytes: &[u8], integrity: &str) -> bool {
+    Integrity::parse(integrity).is_ok_and(|integrity| integrity.verify(bytes).is_ok())
+}
+
+fn local_tarball_changed(error: IntegrityError) -> anyhow::Error {
+    match error {
+        IntegrityError::Mismatch { expected, actual } => LockfileError::TarballChanged {
+            expected,
+            actual,
+            hint: UpdateHint::Install,
+        }
+        .into(),
+        other => other.into(),
+    }
+}
+
+fn tarball_entry(context: &Context, integrity: &Integrity) -> PathBuf {
+    store_entry(context, "tarball", &integrity.to_string())
+}
+
+async fn read_if_exists(path: &Path) -> Result<Option<Vec<u8>>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
+    }
 }
 
 /// Names the package after its own `package.json`, falling back to what the dependent called
@@ -262,6 +398,7 @@ fn describe(source: &ArtifactSource) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lockfile::LockedPackage;
 
     #[test]
     fn test_resolve_path_normalizes_relative_paths() {
@@ -273,6 +410,47 @@ mod tests {
             resolve_path(Path::new("/work/app"), "/opt/lib"),
             PathBuf::from("/opt/lib")
         );
+    }
+
+    #[test]
+    fn test_paths_outside_the_root_are_relative_too() {
+        assert_eq!(
+            root_relative(Path::new("/work/shared/lib"), Path::new("/work/app")),
+            "../shared/lib"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_local_tarballs_match_only_with_the_locked_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(dir.path().join("ms.tgz"), "ms").unwrap();
+        let hash = |contents: &str| Some(Integrity::sha512_of(contents.as_bytes()).to_string());
+        let matches = async |tarballs: &[(&str, Option<String>)]| {
+            let mut lockfile = Lockfile::default();
+            for (index, (path, integrity)) in tarballs.iter().enumerate() {
+                let source = LockedSource::LocalTarball {
+                    path: path.to_string(),
+                    integrity: integrity.clone(),
+                };
+                let package = LockedPackage::new("ms", "1.0.0", source);
+                lockfile.packages.insert(format!("ms@{index}"), package);
+            }
+            local_tarballs_match(&lockfile, &root).await
+        };
+
+        assert!(matches(&[]).await);
+        assert!(matches(&[("../ms.tgz", hash("ms"))]).await);
+        assert!(matches(&[("../ms.tgz", hash("ms")), ("../ms.tgz", hash("ms"))]).await);
+        for (path, integrity) in [
+            ("../ms.tgz", hash("other")),
+            ("../ms.tgz", Some("md5-abc".to_string())),
+            ("../ms.tgz", None),
+            ("../gone.tgz", hash("ms")),
+        ] {
+            assert!(!matches(&[("../ms.tgz", hash("ms")), (path, integrity)]).await);
+        }
     }
 
     #[tokio::test]

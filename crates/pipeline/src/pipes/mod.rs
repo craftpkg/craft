@@ -13,7 +13,7 @@ mod taken_peers;
 mod virtual_store;
 
 pub use bins::{declared_bins, package_bins};
-pub use install_pipe::{ImporterRequest, InstallPipe};
+pub use install_pipe::{ImporterRequest, InstallPipe, installed_part};
 pub use lifecycle::{
     LifecyclePipe, LifecycleReport, ScriptPolicy, run_member_scripts, run_project_scripts,
 };

@@ -95,7 +95,15 @@ craft doesn't run a git dependency's `prepare` script yet. A repository that onl
 }
 ```
 
-Each URL is downloaded once, extracted into the store by content, and locked with its `sha512` integrity.
+The first install downloads the file, keeps it in the store and records its `sha512` hash in `craft.lock`. From then on, `craft install`, `craft add` and `craft ci` only accept that same file, also for a dependency of a dependency. When they have to download it and the server has another one, they stop:
+
+```text
+error: failed to install ms@https://example.com/ms.tgz
+  caused by: tarball integrity mismatch: expected sha512-…, got sha512-…
+  hint: the file has changed since craft.lock was written; if you expected that, run `craft update ms`
+```
+
+[`craft update ms`](/reference/update#tarball-urls) downloads the URL again and records the new hash, and so does `craft add` with the same URL. For a tarball that another package depends on, run `craft update` without names. With `--offline`, both use the earlier download.
 
 ## Local packages
 
@@ -112,10 +120,20 @@ Each URL is downloaded once, extracted into the store by content, and locked wit
 | Specifier | What craft does |
 | --- | --- |
 | `file:<directory>` | Copies the directory into the project (without its `node_modules` and `.git`) on **every** install, and installs its registry dependencies. Edits show up on the next install. |
-| `file:<tarball>` | Extracts the tarball into the store by its content hash. |
+| `file:<tarball>` | Extracts the tarball into the store by its content hash, and records the hash in `craft.lock`. A rebuilt tarball is picked up by the next `craft install`. |
 | `link:<directory>` | Links the directory in place. Its dependencies are **not** installed; it uses its own `node_modules`. Edits show up immediately. |
 
 Relative paths resolve against the directory of the `package.json` that declares them, and `~/` against your home directory.
+
+When `craft install` finds a rebuilt tarball, it records the new hash and tells you:
+
+```text
+$ craft install
+new contents: fixtures (vendor/fixtures-1.0.0.tgz)
+1 package installed in 0.0s
+```
+
+`craft ci` and other [frozen installs](./lockfile#frozen-installs) refuse a rebuilt tarball, so run `craft install` and commit `craft.lock` along with it. They also refuse a directory in its place. A tarball that was deleted fails every install with `… does not exist`, unless the dependency is optional.
 
 `craft add ./packages/ui` names the dependency after the package it finds there and saves `"ui": "file:packages/ui"`. URLs and `file:` / `link:` specifiers are saved as given.
 

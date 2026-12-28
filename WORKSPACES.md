@@ -597,8 +597,6 @@ part of this plan's P0.
 > Done: differences carry the member's path, and added, removed and re-versioned members count. `craft ci` checks
 > `craft.lock` before it deletes any `node_modules`. "Already up to date" takes 8.3 ms on a generated workspace of 50
 > members (median of 10 runs, release build, Apple M5 Max); the target was 20 ms.
-> **Known limit:** a deeper dependency can get another locked version than the one recorded, also in `craft ci`, until
-> 5.11 in REMAINING.md installs from the lockfile's graph.
 
 1. **Compare every importer.** `lock_differences` (`crates/actor/src/lock_state.rs:93`) compares every importer
    against its manifest, and reports each difference prefixed with the package path:

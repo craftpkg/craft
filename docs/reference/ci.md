@@ -24,7 +24,7 @@ Plus the [global options](./cli#global-options).
 3. Installs from the lockfile alone, with no registry metadata requests, taking tarballs from the global store when it has them.
 4. Runs the install scripts of [trusted dependencies](/guide/install-scripts) and the project's own `preinstall`, `install`, `postinstall` and `prepare`.
 
-Direct dependencies get exactly their locked version. A deeper dependency can get [another version from `craft.lock`](/guide/lockfile#how-installs-use-it) that fits its range.
+Every package gets exactly its [locked version](/guide/lockfile#how-installs-use-it), dependencies of dependencies included. A tarball that doesn't match its hash in `craft.lock` [stops the install](/guide/troubleshooting#tarball-integrity-mismatch).
 
 `craft.lock` is never rewritten. To install from the lockfile without removing `node_modules` first, use `craft install --frozen-lockfile`.
 

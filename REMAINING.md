@@ -38,7 +38,6 @@ Missing:
 
 Known problems:
 
-- A deeper dependency can get another locked version than `craft.lock` records, also in `craft ci`. 5.11 fixes it.
 - `craft dlx` fails when `CI` is set, and `craft dlx` with a tarball or git URL never worked.
 - A dependency's `prepare` script doesn't run for git repositories that need a build.
 - `craft.lock` holds absolute paths for `file:` and `link:` dependencies outside the project, so it differs per machine.
@@ -743,7 +742,7 @@ Without a lockfile, craft peaks at 5.5 GB on `large`. It requests full packument
 
 ### 5.11 Install straight from the lockfile's graph · P2
 
-`craft.lock` records every package's resolved `dependencies`, `peerDependencies` and `optionalDependencies`, but `LockPreferences` keeps only versions and returns `package: None`. A package's dependencies are therefore found by extracting it and reading its `package.json`, the same waterfall again: 22 s for `large` with an empty cache, against npm's 13.5 s.
+`craft.lock` records every package's resolved `dependencies`, `peerDependencies` and `optionalDependencies`, but craft uses them only to choose versions. Which dependencies a package has is still found by extracting it and reading its `package.json`, the same waterfall again: 22 s for `large` with an empty cache, against npm's 13.5 s.
 
 - When package.json matches craft.lock, build the `ResolutionGraph` from the lockfile alone, fetch every missing tarball in one parallel pass (5.10), and read bins from the store while linking. When only some dependencies changed, re-resolve just those.
 - Test with the mock registry: a lockfile install makes no packument requests and downloads in parallel.

@@ -43,7 +43,8 @@ See [Dependency sources](/guide/dependency-sources) for every form.
   ```text
   error: no package.json found; run `craft init` to create one
   ```
-- The packages you name resolve afresh, ignoring versions locked in `craft.lock`; the rest of the project keeps its locked versions.
+- The packages you name resolve afresh, ignoring versions locked in `craft.lock`; the rest of the project keeps its locked versions, so an older version of a package you add can stay beside the new one.
+- Naming a [tarball URL](/guide/dependency-sources#tarball-urls) again downloads it again and accepts a changed file.
 - A package already in another section moves: `craft add -D react` takes `react` out of `dependencies`.
 - Entries are inserted in alphabetical order, and `package.json` keeps its indentation, key order and line endings.
 - The whole project is installed, so `node_modules` and `craft.lock` stay consistent.

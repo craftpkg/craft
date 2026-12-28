@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use contract::{Context, Pipeline, Result};
+use contract::{Context, LockfileError, Pipeline, Result};
 use futures::stream::{self, StreamExt};
 use lockfile::{Lockfile, ROOT_IMPORTER};
 use package::{
@@ -11,7 +11,8 @@ use package::{
 };
 use resolver::{
     ArtifactSource, DependencyKind, Edge, EdgeTarget, GraphImporter, NodeId, PeerDependency,
-    ResolutionGraph, ResolvedArtifact, ResolvedNode, Resolver,
+    RecordedDependencies, Release, ResolutionGraph, ResolvedArtifact, ResolvedNode, Resolver,
+    has_conflicting_peers,
 };
 
 use super::peers::resolve_peers;
@@ -21,6 +22,12 @@ use tokio::sync::Mutex;
 const DEPENDENCY_CONCURRENCY: usize = 10;
 
 type RequestSlot = Arc<Mutex<Option<NodeId>>>;
+
+/// A package, and the locked release that answered for its dependencies. That is the package itself,
+/// except for a local one that craft.lock has at another path: requests can then name different
+/// releases, or none. Each is walked, and [`preferred_walks`] picks one, so that the result doesn't
+/// depend on which request came first.
+type Walk = (NodeId, Release);
 
 /// One package to install for, and the direct dependencies to resolve for it.
 #[derive(Debug, Clone)]
@@ -38,11 +45,14 @@ pub struct InstallPipe {
     importers: Vec<ImporterRequest>,
     context: Context,
     resolver: Resolver,
+    /// Whether only the dependencies left out keep the versions of a peer apart. craft.lock is right
+    /// then, and `craft install` wouldn't change it.
+    has_omitted_providers: bool,
     // One slot per distinct request, lock use included; it holds the node that request resolved to.
     requests: Mutex<HashMap<String, RequestSlot>>,
-    // Nodes already being fetched, so each version is downloaded and walked once.
-    claimed_nodes: Mutex<HashSet<NodeId>>,
-    nodes: Mutex<BTreeMap<NodeId, ResolvedNode>>,
+    // Walks already started, so each version is downloaded and walked once.
+    claimed_walks: Mutex<HashSet<Walk>>,
+    walked: Mutex<BTreeMap<Walk, ResolvedNode>>,
 }
 
 impl InstallPipe {
@@ -53,22 +63,40 @@ impl InstallPipe {
             importers,
             context: context.clone(),
             resolver: Resolver::new(context),
+            has_omitted_providers: false,
             requests: Mutex::new(HashMap::new()),
-            claimed_nodes: Mutex::new(HashSet::new()),
-            nodes: Mutex::new(BTreeMap::new()),
+            claimed_walks: Mutex::new(HashSet::new()),
+            walked: Mutex::new(BTreeMap::new()),
         }
     }
 
     /// Resolves against `lockfile` first, so locked versions need no registry metadata. The
-    /// packages under the `refreshed` keys answer only the requests pinned to them.
+    /// packages under the `refreshed` keys answer only the requests that name their key.
     pub fn with_lockfile(
         mut self,
         lockfile: Option<&Lockfile>,
         refreshed: &BTreeSet<String>,
     ) -> Self {
         if let Some(lockfile) = lockfile {
-            self.resolver = self.resolver.with_lockfile(lockfile, refreshed);
+            let installed = installed_part(lockfile, &self.importers);
+            let is_partial = installed != *lockfile;
+            self.has_omitted_providers = is_partial && !has_conflicting_peers(lockfile);
+            let requested = self
+                .importers
+                .iter()
+                .flat_map(|importer| &importer.packages);
+            self.resolver = self
+                .resolver
+                .with_lockfile(lockfile, &installed, refreshed)
+                .accepting_fresh(requested);
         }
+        self
+    }
+
+    /// Lets every tarball in the lockfile have new contents, whichever importer needs it. Those that
+    /// aren't refreshed or asked for afresh keep the locked ones where that needs no download.
+    pub fn accepting_new_tarballs(mut self) -> Self {
+        self.resolver = self.resolver.accepting_new_tarballs();
         self
     }
 
@@ -96,7 +124,7 @@ impl InstallPipe {
         let is_root = importer.id == ROOT_IMPORTER;
         let target = match self.resolve_direct(importer, package).await {
             Ok(target) => target,
-            Err(error) if package.is_optional && !is_invalid_name(&error) => {
+            Err(error) if package.is_optional && !is_never_skipped(&error) => {
                 let dependent = if is_root {
                     String::new()
                 } else {
@@ -109,7 +137,8 @@ impl InstallPipe {
             }
             Err(error) if is_root => return Err(error),
             Err(error) => {
-                return Err(error.context(format!("could not install {}", importer.id)));
+                return Err(updated_in(&importer.id, error)
+                    .context(format!("could not install {}", importer.id)));
             }
         };
         let kind = if package.is_optional {
@@ -198,8 +227,10 @@ impl InstallPipe {
         // Released before recursing so cyclic dependencies find this node instead of waiting on it.
         drop(resolved);
 
-        let is_first_request_for_node = self.claimed_nodes.lock().await.insert(node_id.clone());
-        if !is_first_request_for_node {
+        let release = self.resolver.locked_release(&artifact, package);
+        let walk = (node_id.clone(), release);
+        let is_first_request = self.claimed_walks.lock().await.insert(walk.clone());
+        if !is_first_request {
             return Ok(node_id);
         }
 
@@ -211,7 +242,7 @@ impl InstallPipe {
                 dependencies: Vec::new(),
                 peers: Vec::new(),
             };
-            self.record(node_id.clone(), node).await;
+            self.record(walk, node).await;
             return Ok(node_id);
         }
 
@@ -223,9 +254,15 @@ impl InstallPipe {
             manifest.validate_dependency_names(node_id.as_str())?;
         }
         let ancestry = [ancestry, std::slice::from_ref(&node_id)].concat();
-        let dependencies = self.resolve_dependencies(&artifact, &ancestry).await?;
+        let recorded = self
+            .resolver
+            .recorded_dependencies(&walk.1)
+            .unwrap_or_default();
+        let dependencies = self
+            .resolve_dependencies(&artifact, &recorded, &ancestry)
+            .await?;
         let peers = self
-            .resolve_peer_candidates(&artifact, &dependencies, &ancestry)
+            .resolve_peer_candidates(&artifact, &dependencies, &recorded, &ancestry)
             .await?;
 
         let node = ResolvedNode {
@@ -233,18 +270,19 @@ impl InstallPipe {
             dependencies,
             peers,
         };
-        self.record(node_id.clone(), node).await;
+        self.record(walk, node).await;
         Ok(node_id)
     }
 
     /// Records the package's peers and resolves each required one on its own, so it can be
     /// installed when nothing above the package provides it. A peer the package also lists as a
     /// dependency is just that dependency. A candidate that fails to resolve is not an error,
-    /// invalid names aside: the peer is usually provided.
+    /// unless it is never skipped: the peer is usually provided.
     async fn resolve_peer_candidates(
         &self,
         artifact: &ResolvedArtifact,
         dependencies: &[Edge],
+        recorded: &RecordedDependencies,
         ancestry: &[NodeId],
     ) -> Result<Vec<PeerDependency>> {
         let Some(manifest) = &artifact.package else {
@@ -265,9 +303,13 @@ impl InstallPipe {
             } else {
                 let package =
                     InstallPackage::new(peer.name.clone(), Some(peer.range.clone()), false);
+                let package = match recorded.peers.get(&peer.name) {
+                    Some(keys) => self.resolver.with_recorded_peer(package, keys),
+                    None => package,
+                };
                 match self.resolve_package(&package, ancestry).await {
                     Ok(node_id) => Some(node_id),
-                    Err(error) if is_invalid_name(&error) => return Err(error),
+                    Err(error) if is_never_skipped(&error) => return Err(error),
                     Err(error) => {
                         debug::warning!(
                             "Peer {} of {} not resolvable: {error:#}",
@@ -292,10 +334,37 @@ impl InstallPipe {
         all_resolved(peers)
     }
 
-    async fn record(&self, node_id: NodeId, node: ResolvedNode) {
-        let mut nodes = self.nodes.lock().await;
-        nodes.insert(node_id, node);
-        let count = nodes.len();
+    fn warn_about_conflicting_peers(&self, walks: &BTreeMap<NodeId, (Release, ResolvedNode)>) {
+        for (release, node) in walks.values() {
+            for peer in &node.peers {
+                let artifact = &node.artifact;
+                let versions = self.resolver.conflicting_peer_versions(release, &peer.name);
+                let installed = peer.candidate.as_ref().and_then(|id| walks.get(id));
+                let Some((_, installed)) = installed.filter(|_| !versions.is_empty()) else {
+                    continue;
+                };
+                let hint = if self.has_omitted_providers {
+                    format!("add {} to `dependencies` to choose one", peer.name)
+                } else {
+                    "run `craft install` to update it".to_string()
+                };
+                self.context.reporter.warn(format!(
+                    "craft.lock has several versions of peer {} for {}@{}: {}; installing {} for \
+                     all, {hint}",
+                    peer.name,
+                    artifact.name,
+                    artifact.version,
+                    versions.join(", "),
+                    installed.artifact.label_for(&peer.name)
+                ));
+            }
+        }
+    }
+
+    async fn record(&self, walk: Walk, node: ResolvedNode) {
+        let mut walked = self.walked.lock().await;
+        walked.insert(walk, node);
+        let count = walked.len();
         let noun = if count == 1 { "package" } else { "packages" };
         self.context
             .reporter
@@ -329,6 +398,7 @@ impl InstallPipe {
     async fn resolve_dependencies(
         &self,
         artifact: &ResolvedArtifact,
+        recorded: &RecordedDependencies,
         ancestry: &[NodeId],
     ) -> Result<Vec<Edge>> {
         let is_link = matches!(artifact.source, ArtifactSource::Link { .. });
@@ -358,9 +428,13 @@ impl InstallPipe {
             .map(|(name, (spec, kind))| async move {
                 let package = InstallPackage::new(name.clone(), Some(spec.clone()), false)
                     .with_base_dir(base_dir.clone());
+                let package = match recorded.dependencies.get(&name) {
+                    Some(key) => package.recorded(key),
+                    None => package,
+                };
                 let target = match self.resolve_package(&package, ancestry).await {
                     Ok(target) => target,
-                    Err(error) if is_invalid_name(&error) => return Err(error),
+                    Err(error) if is_never_skipped(&error) => return Err(error),
                     Err(error) if kind == DependencyKind::Optional => {
                         self.context.reporter.warn(format!(
                             "skipping optional dependency {package} of {}: {error:#}",
@@ -420,7 +494,12 @@ impl Pipeline<ResolutionGraph> for InstallPipe {
             stream::iter(requests).buffered(concurrency).collect().await;
 
         let edges = all_resolved(results)?;
-        let nodes = self.nodes.lock().await.clone();
+        let walks = preferred_walks(self.walked.lock().await.clone());
+        self.warn_about_conflicting_peers(&walks);
+        let nodes: BTreeMap<NodeId, ResolvedNode> = walks
+            .into_iter()
+            .map(|(node_id, (_, node))| (node_id, node))
+            .collect();
         let mut dependencies: HashMap<String, Vec<Edge>> = HashMap::new();
         for (importer_id, mut edge) in edges.into_iter().flatten() {
             name_bare_location(&mut edge, &nodes);
@@ -447,6 +526,36 @@ impl Pipeline<ResolutionGraph> for InstallPipe {
     }
 }
 
+/// The part of `lockfile` that installing for `importers` needs, without the dev dependencies that a
+/// production install leaves out.
+pub fn installed_part(lockfile: &Lockfile, importers: &[ImporterRequest]) -> Lockfile {
+    let requested: HashSet<(&str, &str)> = importers
+        .iter()
+        .flat_map(|importer| {
+            let packages = importer.packages.iter();
+            packages.map(|package| (importer.id.as_str(), package.name.as_str()))
+        })
+        .collect();
+    let mut installed = lockfile.clone();
+    installed.retain_dependencies(|importer, name| requested.contains(&(importer, name)));
+    installed
+}
+
+/// One walk per package: the first of those with a locked release at another path, else its own,
+/// which had no recorded dependencies then.
+fn preferred_walks<T>(walked: BTreeMap<Walk, T>) -> BTreeMap<NodeId, (Release, T)> {
+    let mut preferred: BTreeMap<NodeId, (Release, T)> = BTreeMap::new();
+    for ((node_id, release), node) in walked {
+        let is_replaced = preferred
+            .get(&node_id)
+            .is_none_or(|((locked_id, _), _)| *locked_id == node_id);
+        if is_replaced {
+            preferred.insert(node_id, (release, node));
+        }
+    }
+    preferred
+}
+
 fn validate_names(importer: &ImporterRequest) -> Result<()> {
     let listed_by = match importer.id.as_str() {
         ROOT_IMPORTER => "package.json".to_string(),
@@ -459,18 +568,44 @@ fn validate_names(importer: &ImporterRequest) -> Result<()> {
     Ok(())
 }
 
-/// Every result, or an error. An invalid name is reported ahead of any other failure, which could
-/// otherwise pass for a reason to skip an optional package.
+/// Every result, or an error. One that is never skipped is reported ahead of any other failure,
+/// which could otherwise pass for a reason to skip an optional package.
 fn all_resolved<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
     let (resolved, mut errors): (Vec<_>, Vec<_>) =
         results.into_iter().partition(|result| result.is_ok());
-    let invalid_name = errors
+    let never_skipped = errors
         .iter()
-        .position(|error| error.as_ref().is_err_and(is_invalid_name));
-    if let Some(position) = invalid_name {
+        .position(|error| error.as_ref().is_err_and(is_never_skipped));
+    if let Some(position) = never_skipped {
         errors.swap(0, position);
     }
     errors.into_iter().take(1).chain(resolved).collect()
+}
+
+/// Whether an error fails the install even below an optional dependency or an unused peer.
+fn is_never_skipped(error: &anyhow::Error) -> bool {
+    let is_lockfile_broken = matches!(
+        error.downcast_ref(),
+        Some(
+            LockfileError::EntryLost { .. }
+                | LockfileError::TarballChanged { .. }
+                | LockfileError::DifferentHashes { .. }
+                | LockfileError::UnreadableHash { .. }
+                | LockfileError::TarballIsDirectory { .. }
+        )
+    );
+    is_lockfile_broken || is_invalid_name(error)
+}
+
+/// `error` with the workspace package `importer` as where to run the update it suggests.
+fn updated_in(importer: &str, mut error: anyhow::Error) -> anyhow::Error {
+    let hint = error
+        .downcast_mut()
+        .and_then(LockfileError::update_hint_mut);
+    if let Some(hint) = hint {
+        hint.run_in(importer);
+    }
+    error
 }
 
 fn failure_message(package: &InstallPackage, ancestry: &[NodeId]) -> String {
@@ -522,4 +657,40 @@ fn name_bare_location(edge: &mut Edge, nodes: &BTreeMap<NodeId, ResolvedNode>) {
 
     edge.name = node.artifact.name.clone();
     edge.spec = Some(location);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_package_found_at_another_path_in_the_lockfile_is_preferred() {
+        let id = |path: &str| NodeId::new("lib", path);
+        let walk = |here: &str, locked: &str| {
+            let release = (id(locked), "1.0.0".to_string());
+            ((id(here), release), locked.to_string())
+        };
+        let walked = BTreeMap::from([
+            walk("file:/m/lib", "file:/m/lib"),
+            walk("file:/m/lib", "file:/z/lib"),
+            walk("file:/m/lib", "file:/y/lib"),
+            walk("file:/a/lib", "file:/a/lib"),
+            walk("file:/a/lib", "file:/z/lib"),
+            walk("file:/b/lib", "file:/b/lib"),
+        ]);
+
+        let preferred: Vec<(NodeId, String)> = preferred_walks(walked)
+            .into_iter()
+            .map(|(node_id, (_, locked))| (node_id, locked))
+            .collect();
+
+        assert_eq!(
+            preferred,
+            [
+                (id("file:/a/lib"), "file:/z/lib".to_string()),
+                (id("file:/b/lib"), "file:/b/lib".to_string()),
+                (id("file:/m/lib"), "file:/y/lib".to_string()),
+            ]
+        );
+    }
 }

@@ -116,6 +116,7 @@ impl Actor<AddActorPayload> for AddPackageActor {
             workspace: &active.workspace,
             policy: &policy,
             production: false,
+            refits_peers: false,
             kept_dev: Vec::new(),
         };
         let installed_lockfile =

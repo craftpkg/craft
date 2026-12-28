@@ -4,16 +4,20 @@ use contract::{Context, LockfileError, Result, WorkspaceError};
 use lockfile::{Importer, LockedDependency, LockedSource, Lockfile, ROOT_IMPORTER};
 use node_semver::Version;
 use package::{
-    DependencySection, InstallPackage, LockUse, ProjectManifest, Workspace, WorkspacePackage,
+    DependencySection, DependencySpec, InstallPackage, LockUse, ProjectManifest, Workspace,
+    WorkspacePackage,
 };
 use pipeline::{
     INSTALLED_STATE, ScriptPolicy, Specifiers, VIRTUAL_STORE_DIR, declared_bins,
     lockfile_from_graph,
 };
-use resolver::ResolutionGraph;
+use resolver::{ResolutionGraph, local_tarballs_match};
 
 use crate::active_workspace::installed_dependencies;
 use crate::install_actor::manifest_packages;
+
+/// Raise it when an unchanged lockfile has to be laid out differently.
+const LAYOUT: &str = "layout: 2\n";
 
 /// What craft.lock records for the package `id`. A member it doesn't know was added after the last
 /// install.
@@ -36,6 +40,9 @@ pub(crate) struct InstallMode<'a> {
     pub workspace: &'a Workspace,
     pub policy: &'a ScriptPolicy,
     pub production: bool,
+    /// Whether peers that no longer fit were resolved again although craft.lock stays as it is. A
+    /// frozen install uses the recorded ones, so it can't take this one for its own.
+    pub refits_peers: bool,
     /// What a production install keeps although it is a dev dependency, as `<member>: <name>`.
     /// Not visible in craft.lock, which doesn't record a member's peers.
     pub kept_dev: Vec<String>,
@@ -97,13 +104,19 @@ pub(crate) async fn mark_installed(
     mode: &InstallMode<'_>,
 ) -> Result<()> {
     let marker = installed_state_path(context);
-    fsutil::write_if_changed(&marker, installed_state(lockfile, mode)?.as_bytes()).await?;
+    let state = installed_state(lockfile, mode, mode.refits_peers)?;
+    fsutil::write_if_changed(&marker, state.as_bytes()).await?;
     Ok(())
 }
 
 /// The lockfile plus the install mode: changing any of them means the next install has work.
-fn installed_state(lockfile: &Lockfile, mode: &InstallMode<'_>) -> Result<String> {
+fn installed_state(
+    lockfile: &Lockfile,
+    mode: &InstallMode<'_>,
+    refits_peers: bool,
+) -> Result<String> {
     let omitted = if mode.production { "omit: dev\n" } else { "" };
+    let peers = if refits_peers { "peers: refit\n" } else { "" };
     let kept: String = mode
         .kept_dev
         .iter()
@@ -111,7 +124,7 @@ fn installed_state(lockfile: &Lockfile, mode: &InstallMode<'_>) -> Result<String
         .collect();
     let bins = linked_member_bins(lockfile, mode.workspace);
     Ok(format!(
-        "{}{}\n{omitted}{kept}{bins}",
+        "{}{}\n{LAYOUT}{omitted}{peers}{kept}{bins}",
         lockfile.render()?,
         mode.policy.describe()
     ))
@@ -151,7 +164,8 @@ pub(crate) fn with_lock_use(
 /// How the lockfile answers one of `importer`'s own dependencies: with the version its entry
 /// locked while package.json still lists it with that specifier, in any section, else with the
 /// highest version another importer locked for the same name and specifier. Otherwise it is
-/// resolved afresh, though its own dependencies may still come from the lockfile.
+/// resolved afresh, though its own dependencies may still come from the lockfile. A tarball URL
+/// must match the hash another package locked it with, so the lockfile answers for it too.
 fn lock_use(lockfile: Option<&Lockfile>, importer: &str, package: &InstallPackage) -> LockUse {
     let Some(lockfile) = lockfile else {
         return LockUse::Fresh;
@@ -160,26 +174,51 @@ fn lock_use(lockfile: Option<&Lockfile>, importer: &str, package: &InstallPackag
         let importer = lockfile.importer(importer)?;
         entries_in_any_section(importer, package).next()
     };
-    locked_entry(lockfile, importer, package)
+    let key = locked_entry(lockfile, importer, package)
         .or_else(in_any_section)
         .and_then(|entry| pinned_key(lockfile, entry))
-        .or_else(|| highest_key_elsewhere(lockfile, importer, package))
-        .map_or(LockUse::Fresh, |key| LockUse::Pinned(key.to_string()))
+        .or_else(|| highest_key_elsewhere(lockfile, importer, package));
+    match key {
+        Some(key) => LockUse::Pinned(key.to_string()),
+        None if is_tarball_url(package) => LockUse::Preferred,
+        None => LockUse::Fresh,
+    }
 }
 
 /// True when `node_modules` is what `lockfile` describes, so there is nothing to do as long as
 /// [`lock_differences`] finds none. `file:` directories always reinstall, since their source may
-/// have changed.
+/// have changed; `file:` tarballs do when they have. An install that `keeps_lockfile` can't add the
+/// hash of a tarball that craft.lock has none for.
 pub(crate) async fn is_up_to_date(
     context: &Context,
     lockfile: &Lockfile,
     mode: &InstallMode<'_>,
+    keeps_lockfile: bool,
 ) -> bool {
     let has_directories = lockfile
         .packages
         .values()
         .any(|package| matches!(package.resolution, LockedSource::Directory { .. }));
-    !has_directories && is_marked_installed(context, lockfile, mode).await
+    let has_hashes_to_add = !keeps_lockfile && lacks_tarball_hash(lockfile);
+    let always_has_work = has_directories || has_hashes_to_add;
+    !always_has_work
+        && is_marked_installed(context, lockfile, mode).await
+        && local_tarballs_match(lockfile, &context.root).await
+}
+
+fn lacks_tarball_hash(lockfile: &Lockfile) -> bool {
+    lockfile.packages.values().any(|package| {
+        matches!(
+            package.resolution,
+            LockedSource::Tarball {
+                integrity: None,
+                ..
+            } | LockedSource::LocalTarball {
+                integrity: None,
+                ..
+            }
+        )
+    })
 }
 
 /// True when `node_modules` was last laid out from `lockfile`, and no package has lost its own
@@ -194,9 +233,13 @@ pub(crate) async fn is_marked_installed(
     }
 
     let marker = installed_state_path(context);
-    let installed = tokio::fs::read_to_string(&marker).await.ok();
-    let current = installed_state(lockfile, mode).ok();
-    installed.is_some() && installed == current
+    let Ok(installed) = tokio::fs::read_to_string(&marker).await else {
+        return false;
+    };
+    let is_state = |refits_peers: bool| {
+        installed_state(lockfile, mode, refits_peers).is_ok_and(|state| state == installed)
+    };
+    is_state(false) || (mode.refits_peers && is_state(true))
 }
 
 fn has_every_node_modules(workspace: &Workspace, production: bool) -> bool {
@@ -393,6 +436,11 @@ fn highest_key_elsewhere<'a>(
         .max_by_key(|key| (Version::parse(&lockfile.packages[*key].version).ok(), *key))
 }
 
+fn is_tarball_url(package: &InstallPackage) -> bool {
+    let spec = DependencySpec::parse(&package.name, package.version.as_deref());
+    matches!(spec, Ok(DependencySpec::Tarball { .. }))
+}
+
 /// What `node_modules` was last laid out from, so an unchanged project can skip the install
 /// entirely.
 fn installed_state_path(context: &Context) -> std::path::PathBuf {
@@ -473,6 +521,22 @@ mod tests {
     }
 
     #[test]
+    fn test_a_new_tarball_url_is_still_compared() {
+        let lockfile = lockfile(&[("a", "^19", "react@19.1.0")]);
+        let url = "https://example.com/react.tgz";
+
+        assert_eq!(
+            lock_use(Some(&lockfile), "b", &react(url)),
+            LockUse::Preferred
+        );
+        assert_eq!(lock_use(None, "b", &react(url)), LockUse::Fresh);
+        assert_eq!(
+            lock_use(Some(&lockfile), "b", &react("github:o/react")),
+            LockUse::Fresh
+        );
+    }
+
+    #[test]
     fn test_lock_use_skips_local_links_and_missing_packages() {
         let mut lockfile = lockfile(&[
             ("a", "^19", "workspace:packages/react"),
@@ -509,11 +573,16 @@ mod tests {
                 workspace: &workspace,
                 policy: &policy,
                 production: false,
+                refits_peers: false,
                 kept_dev: Vec::new(),
             };
             let lockfile = lockfile(&[(".", "*", member)]);
-            let without_bins = format!("{}{}\n", lockfile.render().unwrap(), policy.describe());
-            let state = installed_state(&lockfile, &mode).unwrap();
+            let without_bins = format!(
+                "{}{}\n{LAYOUT}",
+                lockfile.render().unwrap(),
+                policy.describe()
+            );
+            let state = installed_state(&lockfile, &mode, false).unwrap();
             state.strip_prefix(&without_bins).unwrap().to_string()
         };
 

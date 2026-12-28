@@ -12,7 +12,7 @@ pub use constants::{CRAFT_HOME, CRAFT_REGISTRY, CRAFT_VERSION, DEFAULT_REGISTRY}
 pub use context::{Context, Location};
 pub use errors::{
     ContextError, IntegrityError, LockfileError, NetworkError, PackageError, PeerError,
-    PipelineError, PlatformError, RegistryError, ScriptError, SpecError, TarballError,
+    PipelineError, PlatformError, RegistryError, ScriptError, SpecError, TarballError, UpdateHint,
     WorkspaceError,
 };
 pub use npmrc::{Credentials, NetworkMode, RegistryConfig};

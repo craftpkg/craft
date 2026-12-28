@@ -1,3 +1,5 @@
+use std::fmt::Display;
+
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -144,6 +146,29 @@ pub enum LockfileError {
     #[error("{dependency} is not in craft.lock; run `craft install` to update it")]
     NotLocked { dependency: String },
 
+    /// Another package in craft.lock records it, but its own entry is gone.
+    #[error("{dependency} is not in craft.lock; run `craft install` to update it")]
+    EntryLost { dependency: String },
+
+    #[error("tarball integrity mismatch: expected {expected}, got {actual}")]
+    TarballChanged {
+        expected: String,
+        actual: String,
+        hint: UpdateHint,
+    },
+
+    #[error("craft.lock has different hashes for {address}")]
+    DifferentHashes { address: String, hint: UpdateHint },
+
+    #[error("{error}")]
+    UnreadableHash {
+        error: IntegrityError,
+        hint: UpdateHint,
+    },
+
+    #[error("{path} is locked as a tarball but is a directory")]
+    TarballIsDirectory { path: String },
+
     #[error(
         "craft.lock has lockfileVersion {found}, but this craft reads up to {supported}; upgrade craft"
     )]
@@ -151,6 +176,64 @@ pub enum LockfileError {
 
     #[error("{path} is inside the workspace at {root}; remove it")]
     Stray { path: String, root: String },
+}
+
+impl LockfileError {
+    /// How to accept a tarball that craft.lock refuses.
+    pub fn update_hint_mut(&mut self) -> Option<&mut UpdateHint> {
+        match self {
+            Self::TarballChanged { hint, .. }
+            | Self::DifferentHashes { hint, .. }
+            | Self::UnreadableHash { hint, .. } => Some(hint),
+            _ => None,
+        }
+    }
+}
+
+/// The command that accepts the contents a tarball has now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateHint {
+    Update {
+        /// The dependency to update; `None` for all.
+        name: Option<String>,
+        /// The workspace package to run it in, when it matters and isn't the root.
+        member: Option<String>,
+    },
+    /// `craft install`, which accepts every local tarball wherever it runs.
+    Install,
+}
+
+impl UpdateHint {
+    /// `craft update` without names, which accepts every tarball wherever it runs.
+    pub fn everything() -> Self {
+        Self::Update {
+            name: None,
+            member: None,
+        }
+    }
+
+    /// Says to run it in the workspace package `importer`, if that matters.
+    pub fn run_in(&mut self, importer: &str) {
+        if let Self::Update { member, .. } = self {
+            *member = Some(importer.to_string());
+        }
+    }
+}
+
+impl Display for UpdateHint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self::Update { name, member } = self else {
+            return write!(f, "`craft install`");
+        };
+        match name {
+            Some(name) => write!(f, "`craft update {name}`")?,
+            None => write!(f, "`craft update`")?,
+        }
+        match member {
+            Some(member) => write!(f, " in {member}"),
+            None => Ok(()),
+        }
+    }
 }
 
 #[derive(Error, Debug)]

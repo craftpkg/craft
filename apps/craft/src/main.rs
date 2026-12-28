@@ -2,7 +2,7 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use cli::Cli;
-use contract::{Context, NetworkMode, Result, ScriptError};
+use contract::{Context, LockfileError, NetworkMode, Result, ScriptError, UpdateHint};
 use manager::CraftManager;
 use progress::{OutputMode, Reporter};
 
@@ -70,8 +70,26 @@ fn report(error: &anyhow::Error) -> ExitCode {
 }
 
 /// Advice for failures with a common, fixable cause.
-fn hint(error: &anyhow::Error) -> Option<&'static str> {
-    error.chain().find_map(|cause| {
+fn hint(error: &anyhow::Error) -> Option<String> {
+    match error.downcast_ref() {
+        Some(LockfileError::TarballChanged { hint, .. }) => {
+            return Some(format!(
+                "the file has changed since craft.lock was written; if you expected that, run {hint}"
+            ));
+        }
+        Some(
+            LockfileError::DifferentHashes { hint, .. }
+            | LockfileError::UnreadableHash { hint, .. },
+        ) => {
+            return Some(format!("to accept the file as it is, run {hint}"));
+        }
+        Some(LockfileError::TarballIsDirectory { .. }) => {
+            let hint = UpdateHint::Install;
+            return Some(format!("to install the directory, run {hint}"));
+        }
+        _ => {}
+    }
+    let advice = error.chain().find_map(|cause| {
         let io_error = cause.downcast_ref::<std::io::Error>()?;
         match io_error.kind() {
             std::io::ErrorKind::PermissionDenied => {
@@ -82,5 +100,6 @@ fn hint(error: &anyhow::Error) -> Option<&'static str> {
             }
             _ => None,
         }
-    })
+    })?;
+    Some(advice.to_string())
 }

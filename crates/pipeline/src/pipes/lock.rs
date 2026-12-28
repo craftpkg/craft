@@ -6,7 +6,7 @@ use lockfile::{
 };
 use resolver::{
     ArtifactSource, DependencyKind, EdgeTarget, GraphImporter, NodeId, ResolutionGraph,
-    ResolvedArtifact,
+    ResolvedArtifact, root_relative,
 };
 
 /// Importer id → dependency name → the spec its package.json lists.
@@ -130,12 +130,6 @@ pub(super) fn lock_key(id: &NodeId, root: &Path) -> String {
         .replace('\\', "/")
         .replace(&format!("file:{root_prefix}"), "file:")
         .replace(&format!("link:{root_prefix}"), "link:")
-}
-
-fn root_relative(path: &Path, root: &Path) -> String {
-    fsutil::relative_target(&root.join("package.json"), path)
-        .to_string_lossy()
-        .replace('\\', "/")
 }
 
 #[cfg(test)]
@@ -307,14 +301,6 @@ mod tests {
         assert_eq!(
             plugin.peer_dependencies["@acme/ui"],
             "workspace:packages/ui"
-        );
-    }
-
-    #[test]
-    fn test_paths_outside_the_root_are_relative_too() {
-        assert_eq!(
-            root_relative(Path::new("/work/shared/lib"), Path::new("/work/app")),
-            "../shared/lib"
         );
     }
 }

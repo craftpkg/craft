@@ -5,7 +5,8 @@ use std::time::Instant;
 use contract::{Actor, Context, LockfileError, Pipeline, Result};
 use lockfile::Lockfile;
 use package::{InstallPackage, PackageJson};
-use pipeline::{InstallPipe, LinkerPipe};
+use pipeline::{InstallPipe, LinkerPipe, installed_part};
+use resolver::{has_conflicting_peers, local_tarballs_match};
 
 use crate::active_workspace::ActiveWorkspace;
 use crate::lock_state::{
@@ -51,13 +52,14 @@ impl Actor<InstallOptions> for InstallActor {
         } else {
             Vec::new()
         };
+        let is_frozen = self.options.frozen_lockfile || self.context.ci;
         let mode = InstallMode {
             workspace,
             policy: &policy,
             production: self.options.production,
+            refits_peers: self.options.production && !is_frozen,
             kept_dev,
         };
-        let is_frozen = self.options.frozen_lockfile || self.context.ci;
         let differences = lockfile
             .as_ref()
             .map(|lockfile| lock_differences(lockfile, workspace))
@@ -71,14 +73,19 @@ impl Actor<InstallOptions> for InstallActor {
         if self.options.clean {
             remove_node_modules(&active.node_modules_dirs()).await?;
         }
+        let keeps_lockfile = is_frozen || self.options.production;
         if let Some(lockfile) = matching_lockfile
-            && is_up_to_date(&self.context, lockfile, &mode).await
+            && is_up_to_date(&self.context, lockfile, &mode, keeps_lockfile).await
         {
             self.context.reporter.line("Already up to date");
             return Ok(());
         }
 
         let importers = active.requests(lockfile.as_ref(), self.options.production);
+        let kept_part = lockfile
+            .as_ref()
+            .filter(|_| keeps_lockfile)
+            .map(|lockfile| installed_part(lockfile, &importers));
         let mut pipe = InstallPipe::new(&self.context, workspace, importers)
             .with_lockfile(lockfile.as_ref(), &BTreeSet::new());
         if is_frozen {
@@ -88,10 +95,13 @@ impl Actor<InstallOptions> for InstallActor {
         LinkerPipe::new(&self.context, graph.clone()).run().await?;
         run_install_scripts(&self.context, graph.clone(), &active, &policy, true).await?;
 
-        let keeps_lockfile = is_frozen || self.options.production;
         let installed_lockfile = match lockfile.as_ref().filter(|_| keeps_lockfile) {
             Some(lockfile) => {
-                if matching_lockfile.is_some() {
+                let has_locked_contents = local_tarballs_match(lockfile, &self.context.root).await;
+                let is_installed_as_locked = matching_lockfile.is_some()
+                    && !kept_part.as_ref().is_some_and(has_conflicting_peers)
+                    && has_locked_contents;
+                if is_installed_as_locked {
                     mark_installed(&self.context, lockfile, &mode).await?;
                 }
                 lockfile.clone()
