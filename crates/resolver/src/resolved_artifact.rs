@@ -111,9 +111,14 @@ impl Display for ResolvedArtifact {
 
 /// A short, stable hash of `key` for directory names in the store and virtual store.
 pub fn short_hash(key: &str) -> String {
+    full_hash(key)[..SOURCE_HASH_LENGTH].to_string()
+}
+
+/// The hash of `key` in 64 hex characters, for names that vouch for what they hold: two keys with
+/// the same [`short_hash`] can be made on purpose.
+pub fn full_hash(key: &str) -> String {
     let digest = Sha256::digest(key.as_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    hex[..SOURCE_HASH_LENGTH].to_string()
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// `text` as the name of a single file or directory: `@scope/x` becomes `@scope+x`.
@@ -135,7 +140,7 @@ pub(crate) fn git_package_dir(context: &Context, url: &str, sha: &str) -> PathBu
 pub(crate) fn store_entry(context: &Context, kind: &str, key: &str) -> PathBuf {
     context
         .store_dir()
-        .join(format!("{kind}-{}", short_hash(key)))
+        .join(format!("{kind}-{}", full_hash(key)))
 }
 
 #[cfg(test)]
@@ -177,6 +182,28 @@ mod tests {
         entry("evil", "1.0.0/../../../../outside");
         entry("evil", "1.0.0\\..\\outside");
         entry("../../evil", "1.0.0");
+    }
+
+    #[test]
+    fn test_tarball_and_git_entries_are_named_by_the_whole_hash() {
+        let context = Context::new("/work/app".into(), "/home/me/.craft".into(), false);
+        let tarball = ResolvedArtifact {
+            integrity: Some(Integrity::sha512_of(b"ms")),
+            ..artifact(ArtifactSource::Tarball {
+                url: "https://x.test/ms.tgz".to_string(),
+            })
+        };
+        let git = artifact(ArtifactSource::Git {
+            url: "https://x.test/ms.git".to_string(),
+            sha: "abc123".to_string(),
+        });
+
+        for (artifact, kind) in [(tarball, "tarball-"), (git, "git-")] {
+            let dir = artifact.package_dir(&context);
+            let name = dir.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with(kind), "{name}");
+            assert_eq!(name.len(), kind.len() + 64, "{name}");
+        }
     }
 
     #[test]

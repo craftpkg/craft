@@ -453,6 +453,28 @@ fn an_earlier_download_that_does_not_match_is_downloaded_again() {
 }
 
 #[test]
+fn a_store_entry_under_a_shortened_hash_is_not_trusted() {
+    let registry = MockRegistry::start();
+    let project = project_with_tarball(&registry, &["ms"]);
+    let is_tarball =
+        |entry: &String| entry.starts_with("tarball-") && project.store_dir().join(entry).is_dir();
+    let entry = project.store_entries().into_iter().find(is_tarball);
+    let entry = project.store_dir().join(entry.expect("ms is in the store"));
+    let name = entry.file_name().expect("entry name").to_string_lossy();
+    let shortened = entry.with_file_name(&name[.."tarball-".len() + 12]);
+    std::fs::remove_dir_all(&entry).expect("remove the store entry");
+    std::fs::create_dir(&shortened).expect("create the shortened entry");
+    let manifest = json!({ "name": "ms", "version": "2.0.0" }).to_string();
+    std::fs::write(shortened.join("package.json"), manifest).expect("write package.json");
+    std::fs::write(shortened.join("index.js"), CHANGED_MS).expect("write index.js");
+    std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
+
+    project.craft().arg("ci").assert().success();
+
+    assert_eq!(project.require("ms"), Ok(json!("original")));
+}
+
+#[test]
 fn a_locked_tarball_without_a_hash_gets_one() {
     let registry = MockRegistry::start();
     let project = project_with_tarball(&registry, &["ms"]);

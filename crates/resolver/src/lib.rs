@@ -16,7 +16,9 @@ pub use graph::{
 };
 pub use locked::{LockPreferences, LockedTarball, RecordedDependencies};
 pub use npm::NpmResolver;
-pub use resolved_artifact::{ArtifactSource, ResolvedArtifact, path_segment, short_hash};
+pub use resolved_artifact::{
+    ArtifactSource, ResolvedArtifact, full_hash, path_segment, short_hash,
+};
 pub use resolver::Resolver;
 pub use sources::resolve_path;
 pub use unprovided_peers::has_conflicting_peers;
