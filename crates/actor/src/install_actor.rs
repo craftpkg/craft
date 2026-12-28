@@ -92,8 +92,7 @@ impl Actor<InstallOptions> for InstallActor {
 
         let installed_lockfile = match lockfile.as_ref().filter(|_| keeps_lockfile) {
             Some(lockfile) => {
-                let has_locked_contents =
-                    is_frozen || local_tarballs_match(lockfile, &self.context.root);
+                let has_locked_contents = local_tarballs_match(lockfile, &self.context.root).await;
                 let is_installed_as_locked = matching_lockfile.is_some()
                     && !has_conflicting_peers(lockfile)
                     && has_locked_contents;

@@ -24,8 +24,8 @@ pub struct LockPreferences {
     versions: HashMap<String, String>,
     /// What each tarball that isn't refreshed must contain, by its [`address`].
     tarballs: HashMap<LockedSource, TarballAnswer>,
-    /// The [`address`] of each local tarball, by its craft.lock key.
-    local_tarballs: HashMap<String, LockedSource>,
+    /// Every locked `file:` package, by its craft.lock key.
+    local_packages: HashMap<String, LocalPackage>,
 }
 
 /// What craft.lock says about the contents of a tarball dependency.
@@ -62,7 +62,13 @@ pub struct RecordedDependencies {
 
 /// A package at one version and source, regardless of its peers. The id alone lacks the version of
 /// a local folder.
-type Release = (NodeId, String);
+pub type Release = (NodeId, String);
+
+#[derive(Debug)]
+struct LocalPackage {
+    artifact: ResolvedArtifact,
+    resolution: LockedSource,
+}
 
 /// A [`Release`] as craft.lock spells it: name, version and source.
 pub(crate) type LockedRelease<'l> = (&'l str, &'l str, &'l LockedSource);
@@ -99,6 +105,15 @@ impl LockPreferences {
             preferences
                 .versions
                 .insert(key.clone(), package.version.clone());
+            let artifact = locked_artifact(package, root);
+            if is_local(&artifact.source) {
+                let resolution = package.resolution.clone();
+                let local = LocalPackage {
+                    artifact,
+                    resolution,
+                };
+                preferences.local_packages.insert(key.clone(), local);
+            }
             let is_refreshed = refreshed_releases.contains(&release(package));
             if !is_refreshed {
                 let peers = unprovided_peers.get(&release(package));
@@ -139,15 +154,10 @@ impl LockPreferences {
     }
 
     fn lock_tarballs(&mut self, lockfile: &Lockfile) {
-        for (key, package) in &lockfile.packages {
+        for package in lockfile.packages.values() {
             let Some(locked) = locked_tarball(&package.resolution) else {
                 continue;
             };
-            let is_local = matches!(package.resolution, LockedSource::LocalTarball { .. });
-            if is_local {
-                self.local_tarballs
-                    .insert(key.clone(), address(&package.resolution));
-            }
             let known = self
                 .tarballs
                 .entry(address(&package.resolution))
@@ -172,7 +182,7 @@ impl LockPreferences {
     ) {
         let artifact = locked_artifact(package, root);
         self.recorded
-            .entry((artifact.node_id(), artifact.version))
+            .entry(own_release(&artifact))
             .or_insert_with(|| RecordedDependencies {
                 dependencies: package
                     .dependencies
@@ -208,13 +218,29 @@ impl LockPreferences {
         }
     }
 
+    /// What craft.lock has `artifact`, requested with `lock_use`, as: usually itself. A `file:`
+    /// package can be at another path on each machine, as with `~/lib` or inside another package,
+    /// so one that isn't locked at its path is the package `lock_use` names, if they are alike.
+    pub fn locked_release(&self, artifact: &ResolvedArtifact, lock_use: &LockUse) -> Release {
+        let own = own_release(artifact);
+        let is_found = !is_local(&artifact.source) || self.recorded.contains_key(&own);
+        if is_found {
+            return own;
+        }
+        let (LockUse::Pinned(key) | LockUse::Recorded(key)) = lock_use else {
+            return own;
+        };
+        self.local_packages
+            .get(key)
+            .filter(|local| is_same_apart_from_path(&local.artifact, artifact))
+            .map(|local| own_release(&local.artifact))
+            .filter(|elsewhere| self.recorded.contains_key(elsewhere))
+            .unwrap_or(own)
+    }
+
     /// `None` when craft.lock lacks the package or it is being refreshed.
-    pub fn recorded_dependencies(
-        &self,
-        artifact: &ResolvedArtifact,
-    ) -> Option<&RecordedDependencies> {
-        self.recorded
-            .get(&(artifact.node_id(), artifact.version.clone()))
+    pub fn recorded_dependencies(&self, release: &Release) -> Option<&RecordedDependencies> {
+        self.recorded.get(release)
     }
 
     /// Whether `lock_use` names a recorded package that has no entry of its own, as after merging
@@ -309,8 +335,8 @@ impl LockPreferences {
         else {
             return Ok(locked);
         };
-        match self.local_tarballs.get(key) {
-            Some(elsewhere) => self.tarball(lock_use, elsewhere),
+        match self.local_packages.get(key) {
+            Some(elsewhere) => self.tarball(lock_use, &elsewhere.resolution),
             None => Ok(locked),
         }
     }
@@ -421,6 +447,25 @@ fn address(source: &LockedSource) -> LockedSource {
         *integrity = None;
     }
     address
+}
+
+/// An artifact as itself, wherever craft.lock has it.
+fn own_release(artifact: &ResolvedArtifact) -> Release {
+    (artifact.node_id(), artifact.version.clone())
+}
+
+/// Whether the source is a `file:` path.
+fn is_local(source: &ArtifactSource) -> bool {
+    matches!(
+        source,
+        ArtifactSource::LocalTarball { .. } | ArtifactSource::Directory { .. }
+    )
+}
+
+fn is_same_apart_from_path(locked: &ResolvedArtifact, artifact: &ResolvedArtifact) -> bool {
+    let is_same_kind =
+        std::mem::discriminant(&locked.source) == std::mem::discriminant(&artifact.source);
+    is_same_kind && locked.name == artifact.name && locked.version == artifact.version
 }
 
 /// The package as an install resolves it, its local paths absolute again.
@@ -620,7 +665,7 @@ mod tests {
         let recorded = |refreshed: &[&str], version: &str, dir: &str| {
             let refreshed = refreshed.iter().map(ToString::to_string).collect();
             LockPreferences::from_lockfile(&lockfile, &refreshed, Path::new("/work/app"))
-                .recorded_dependencies(&artifact(version, dir))
+                .recorded_dependencies(&own_release(&artifact(version, dir)))
                 .cloned()
         };
 
@@ -637,6 +682,50 @@ mod tests {
         assert_eq!(recorded(&[], "1.1.0", "/work/shared/lib"), None);
         assert_eq!(recorded(&[], "1.0.0", "/work/app/lib"), None);
         assert_eq!(recorded(&[key], "1.0.0", "/work/shared/lib"), None);
+    }
+
+    #[test]
+    fn test_a_moved_local_package_is_the_one_its_request_names() {
+        let mut lockfile = lockfile();
+        for (key, version, path) in [
+            ("lib@home", "1.0.0", "../../home/me/lib"),
+            ("lib@vendor", "1.0.0", "vendor/lib"),
+            ("lib@old", "0.9.0", "../../home/me/old"),
+        ] {
+            let source = LockedSource::Directory {
+                path: path.to_string(),
+            };
+            let package = LockedPackage::new("lib", version, source);
+            lockfile.packages.insert(key.to_string(), package);
+        }
+        let at = |path: &str| fsutil::normalize_lexically(&Path::new("/work/app").join(path));
+        let artifact = |source: ArtifactSource| ResolvedArtifact {
+            source,
+            ..locked_artifact(&lockfile.packages["lib@home"], Path::new("/work/app"))
+        };
+        let directory = |path: &str| artifact(ArtifactSource::Directory { path: at(path) });
+        let release = |refreshed: &[&str], artifact: &ResolvedArtifact, lock_use: &LockUse| {
+            let refreshed = refreshed.iter().map(ToString::to_string).collect();
+            LockPreferences::from_lockfile(&lockfile, &refreshed, Path::new("/work/app"))
+                .locked_release(artifact, lock_use)
+        };
+        let moved = directory("../../home/you/lib");
+        let own = own_release(&moved);
+        let locked = own_release(&directory("../../home/me/lib"));
+
+        for lock_use in [pinned("lib@home"), recorded("lib@home")] {
+            assert_eq!(release(&[], &moved, &lock_use), locked);
+            assert_eq!(release(&["lib@home"], &moved, &lock_use), own);
+            let vendor = directory("vendor/lib");
+            assert_eq!(release(&[], &vendor, &lock_use), own_release(&vendor));
+            let tarball = artifact(ArtifactSource::LocalTarball {
+                path: at("../../home/you/lib"),
+            });
+            assert_eq!(release(&[], &tarball, &lock_use), own);
+        }
+        for lock_use in [LockUse::Preferred, LockUse::Fresh, recorded("lib@old")] {
+            assert_eq!(release(&[], &moved, &lock_use), own);
+        }
     }
 
     #[test]

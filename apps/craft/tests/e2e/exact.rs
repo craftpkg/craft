@@ -1088,12 +1088,10 @@ fn a_missing_local_tarball_is_not_up_to_date() {
     std::fs::remove_file(project.path().join("vendor/ms.tgz")).expect("remove the tarball");
 
     for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
-        project
-            .craft()
-            .args(args)
-            .assert()
-            .failure()
-            .stderr(contains("failed to install ms@file:./vendor/ms.tgz"));
+        project.craft().args(args).assert().failure().stderr(
+            contains("failed to install ms@file:./vendor/ms.tgz")
+                .and(contains("ms.tgz does not exist\n")),
+        );
     }
 }
 
@@ -1159,6 +1157,170 @@ fn a_local_tarball_in_another_home_directory_is_compared() {
     craft_at("other", "ci")
         .failure()
         .stderr(contains("tarball integrity mismatch"));
+}
+
+#[test]
+fn a_local_folder_in_another_home_directory_keeps_its_locked_dependencies() {
+    for command in ["ci", "install"] {
+        let registry = MockRegistry::start();
+        registry.publish(PackageFixture::new("ms", "2.0.0"));
+        let homes = tempfile::tempdir().expect("home directories");
+        for home in ["one", "two"] {
+            let home = homes.path().join(home);
+            let manifest = json!({
+                "name": "lib",
+                "version": "1.0.0",
+                "dependencies": { "ms": "^2.0.0", "foo": "file:../foo.tgz" },
+            });
+            std::fs::create_dir_all(home.join("lib")).expect("create lib");
+            std::fs::write(home.join("lib/package.json"), manifest.to_string())
+                .expect("write package.json of lib");
+            let foo = PackageFixture::new("foo", "1.0.0").tarball();
+            std::fs::write(home.join("foo.tgz"), foo).expect("write foo.tgz");
+        }
+        let project = Project::new(
+            &registry,
+            json!({ "dependencies": { "lib": "file:~/lib" } }),
+        );
+        let craft_at = |home: &str, args: &[&str]| {
+            let mut craft = project.craft();
+            craft.env("HOME", homes.path().join(home)).args(args);
+            craft.assert().success();
+        };
+        craft_at("one", &["install"]);
+        registry.publish(PackageFixture::new("ms", "2.1.0"));
+        craft_at("one", &["add", "ms@2.1.0"]);
+
+        craft_at("two", &[command]);
+
+        assert_eq!(ms_of(&project, "lib"), "2.0.0", "craft {command}");
+        assert_eq!(peer_of(&project, "lib", "foo"), "1.0.0");
+
+        // `x` isn't in craft.lock, so it doesn't say which locked package its `lib` is.
+        let x = json!({ "name": "x", "dependencies": { "lib": "file:~/lib" } });
+        project.write_file("x/package.json", &x.to_string());
+        let mut manifest = project.package_json();
+        manifest["dependencies"]["x"] = json!("file:./x");
+        manifest["dependencies"]["a"] = json!("file:./x");
+        project.write_file("package.json", &manifest.to_string());
+        craft_at("two", &["install"]);
+        assert_eq!(ms_of(&project, "lib"), "2.0.0", "craft {command}");
+    }
+}
+
+#[test]
+fn packages_inside_a_tarball_keep_their_locked_dependencies_on_another_machine() {
+    let foo = PackageFixture::new("foo", "1.0.0").tarball();
+    let inner = json!({
+        "name": "inner",
+        "version": "1.0.0",
+        "dependencies": { "ms": "^2.0.0", "foo": "file:../foo.tgz" },
+    });
+    let bundle = |name: &str| {
+        PackageFixture::new(name, "1.0.0")
+            .dependency("foo", "file:./foo.tgz")
+            .dependency("inner", "file:./inner")
+            .file("foo.tgz", &foo)
+            .file("inner/package.json", &inner.to_string())
+    };
+    let machines = tempfile::tempdir().expect("machines");
+    let homes = ["one", "deeper/two"].map(|home| machines.path().join(home));
+    for home in &homes {
+        std::fs::create_dir_all(home).expect("create a home directory");
+        std::fs::write(home.join("local.tgz"), bundle("local").tarball()).expect("write local.tgz");
+    }
+    for name in ["local", "remote"] {
+        let registry = MockRegistry::start();
+        registry
+            .publish(PackageFixture::new("ms", "2.0.0"))
+            .publish(bundle("remote"));
+        let spec = match name {
+            "local" => "file:~/local.tgz".to_string(),
+            _ => registry.tarball_url("remote", "1.0.0"),
+        };
+        let project = Project::new(&registry, json!({ "dependencies": { name: spec } }));
+        let craft_at = |home: &std::path::Path, args: &[&str]| {
+            let mut craft = project.craft();
+            craft
+                .env("HOME", home)
+                .env("CRAFT_HOME", home.join(".craft"))
+                .args(args);
+            craft.assert().success();
+        };
+        craft_at(&homes[0], &["install"]);
+        registry.publish(PackageFixture::new("ms", "2.1.0"));
+        craft_at(&homes[0], &["add", "ms@2.1.0"]);
+
+        craft_at(&homes[1], &["ci"]);
+
+        let inner = real_path(&project, name).with_file_name("inner");
+        let inner = std::fs::canonicalize(inner).expect("inner is installed");
+        let ms = std::fs::read_to_string(inner.with_file_name("ms").join("package.json"));
+        let ms: Value = serde_json::from_str(&ms.expect("read package.json of ms")).expect("JSON");
+        assert_eq!(ms["version"], "2.0.0", "{name}");
+    }
+}
+
+#[test]
+fn a_skipped_local_tarball_is_installed_once_it_is_back() {
+    let registry = MockRegistry::start();
+    let project = Project::new(
+        &registry,
+        json!({ "optionalDependencies": { "ms": "file:./vendor/ms.tgz" } }),
+    );
+    write_local_tarball(&project, ORIGINAL_MS);
+    project.craft().arg("install").assert().success();
+    let tarball = project.path().join("vendor/ms.tgz");
+    let install_frozen = || {
+        let mut craft = project.craft();
+        craft.args(["install", "--frozen-lockfile"]).assert()
+    };
+
+    for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+        std::fs::remove_file(&tarball).expect("remove the tarball");
+        install_frozen()
+            .success()
+            .stderr(contains("skipping optional dependency ms").and(contains("does not exist")));
+        assert!(project.require("ms").is_err());
+        write_local_tarball(&project, ORIGINAL_MS);
+
+        project.craft().args(args).assert().success();
+
+        assert_eq!(project.require("ms"), Ok(json!("original")));
+    }
+}
+
+#[test]
+fn frozen_installs_refuse_a_directory_in_place_of_a_local_tarball() {
+    let registry = MockRegistry::start();
+    for section in ["dependencies", "optionalDependencies"] {
+        let project = Project::new(
+            &registry,
+            json!({ section: { "ms": "file:./vendor/ms.tgz" } }),
+        );
+        write_local_tarball(&project, ORIGINAL_MS);
+        project.craft().arg("install").assert().success();
+        let lockfile = project.read_file("craft.lock");
+        std::fs::remove_file(project.path().join("vendor/ms.tgz")).expect("remove the tarball");
+        project.write_file(
+            "vendor/ms.tgz/package.json",
+            r#"{ "name": "ms", "version": "2.0.0" }"#,
+        );
+        project.write_file("vendor/ms.tgz/index.js", CHANGED_MS);
+
+        for args in [&["install", "--frozen-lockfile"][..], &["ci"]] {
+            project.craft().args(args).assert().failure().stderr(
+                contains("vendor/ms.tgz is locked as a tarball but is a directory\n")
+                    .and(contains("run `craft install`\n")),
+            );
+            assert_eq!(project.read_file("craft.lock"), lockfile);
+        }
+
+        project.craft().arg("install").assert().success();
+        assert_eq!(project.require("ms"), Ok(json!("changed")));
+        project.craft().arg("ci").assert().success();
+        assert_eq!(project.require("ms"), Ok(json!("changed")));
+    }
 }
 
 #[test]

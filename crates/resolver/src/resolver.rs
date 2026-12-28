@@ -1,15 +1,16 @@
-use crate::locked::{BrokenHash, LockPreferences, LockedTarball, RecordedDependencies};
+use crate::locked::{BrokenHash, LockPreferences, LockedTarball, RecordedDependencies, Release};
 use crate::sources::{
     RemoteTarball, fetch_remote_tarball, resolve_directory, resolve_git, resolve_link,
     resolve_local_tarball, resolve_path, root_relative, stored_tarball,
 };
 use crate::{ArtifactSource, NpmResolver, ResolvedArtifact, download_artifact::DownloadArtifact};
-use anyhow::{Context as _, anyhow};
+use anyhow::{Context as _, anyhow, bail};
 use contract::{Context, IntegrityError, LockfileError, Result, SpecError, UpdateHint};
 use lockfile::{LockedSource, Lockfile};
 use network::{Integrity, Network};
 use package::{DependencySpec, InstallPackage, LockUse};
 use std::collections::{BTreeSet, HashMap};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -81,13 +82,16 @@ impl Resolver {
         self
     }
 
-    /// What craft.lock says `artifact`'s own dependencies resolved to; `None` when it lacks the
+    /// The locked package that answers for the dependencies of `artifact`, which `package` asked
+    /// for: itself, or for a local one possibly the same package at the path of another machine.
+    pub fn locked_release(&self, artifact: &ResolvedArtifact, package: &InstallPackage) -> Release {
+        self.locked.locked_release(artifact, &package.lock_use)
+    }
+
+    /// What craft.lock says the dependencies of `release` resolved to; `None` when it lacks the
     /// package or the package is being refreshed.
-    pub fn recorded_dependencies(
-        &self,
-        artifact: &ResolvedArtifact,
-    ) -> Option<RecordedDependencies> {
-        self.locked.recorded_dependencies(artifact).cloned()
+    pub fn recorded_dependencies(&self, release: &Release) -> Option<RecordedDependencies> {
+        self.locked.recorded_dependencies(release).cloned()
     }
 
     /// `package`, a peer nobody provides, asking for the first of the recorded `keys` that fits it.
@@ -107,13 +111,13 @@ impl Resolver {
         }
     }
 
-    /// The versions craft.lock has for a peer that `artifact` brings itself, lowest first, when a
+    /// The versions craft.lock has for a peer that `release` brings itself, lowest first, when a
     /// frozen install finds several: it installs one for all and can't correct craft.lock.
-    pub fn conflicting_peer_versions(&self, artifact: &ResolvedArtifact, peer: &str) -> Vec<&str> {
+    pub fn conflicting_peer_versions(&self, release: &Release, peer: &str) -> Vec<&str> {
         if !self.is_frozen {
             return Vec::new();
         }
-        let recorded = self.locked.recorded_dependencies(artifact);
+        let recorded = self.locked.recorded_dependencies(release);
         let versions = recorded
             .and_then(|recorded| recorded.peers.get(peer))
             .map(|keys| self.locked.versions_of(keys))
@@ -161,14 +165,8 @@ impl Resolver {
                 self.npm_resolver.resolve(name, requirement).await
             }
             DependencySpec::File { path, .. } => {
-                let path = resolve_path(base_dir, path);
-                if path.is_file() {
-                    let required = self.required_contents(package, &path)?;
-                    resolve_local_tarball(&self.context, requested_name, path, required.as_ref())
-                        .await
-                } else {
-                    resolve_directory(requested_name, path).await
-                }
+                self.resolve_file(package, requested_name, resolve_path(base_dir, path))
+                    .await
             }
             DependencySpec::Link { path, .. } => {
                 resolve_link(requested_name, resolve_path(base_dir, path)).await
@@ -199,6 +197,36 @@ impl Resolver {
             }
             .into()),
         }
+    }
+
+    /// `file:<path>`, a tarball or a directory. A frozen install accepts neither in place of the
+    /// other.
+    async fn resolve_file(
+        &self,
+        package: &InstallPackage,
+        requested_name: Option<&str>,
+        path: PathBuf,
+    ) -> Result<ResolvedArtifact> {
+        let metadata = match tokio::fs::metadata(&path).await {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                bail!("{} does not exist", path.display())
+            }
+            metadata => metadata.with_context(|| format!("failed to read {}", path.display()))?,
+        };
+        if metadata.is_file() {
+            let required = self.required_contents(package, &path)?;
+            return resolve_local_tarball(&self.context, requested_name, path, required.as_ref())
+                .await;
+        }
+
+        if self.is_frozen {
+            let path = root_relative(&path, &self.context.root);
+            let locked = self.locked.local_tarball(&package.lock_use, &path);
+            if locked != Ok(LockedTarball::Unlocked) {
+                return Err(LockfileError::TarballIsDirectory { path }.into());
+            }
+        }
+        resolve_directory(requested_name, path).await
     }
 
     /// The hash that the local tarball at `path` must have. Only frozen installs require one; others

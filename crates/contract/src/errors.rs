@@ -166,6 +166,9 @@ pub enum LockfileError {
         hint: UpdateHint,
     },
 
+    #[error("{path} is locked as a tarball but is a directory")]
+    TarballIsDirectory { path: String },
+
     #[error(
         "craft.lock has lockfileVersion {found}, but this craft reads up to {supported}; upgrade craft"
     )]

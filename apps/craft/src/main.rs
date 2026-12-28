@@ -2,7 +2,7 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use cli::Cli;
-use contract::{Context, LockfileError, NetworkMode, Result, ScriptError};
+use contract::{Context, LockfileError, NetworkMode, Result, ScriptError, UpdateHint};
 use manager::CraftManager;
 use progress::{OutputMode, Reporter};
 
@@ -82,6 +82,10 @@ fn hint(error: &anyhow::Error) -> Option<String> {
             | LockfileError::UnreadableHash { hint, .. },
         ) => {
             return Some(format!("to accept the file as it is, run {hint}"));
+        }
+        Some(LockfileError::TarballIsDirectory { .. }) => {
+            let hint = UpdateHint::Install;
+            return Some(format!("to install the directory, run {hint}"));
         }
         _ => {}
     }

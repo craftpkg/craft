@@ -26,7 +26,7 @@ pub struct PackageFixture {
 #[derive(Debug, Clone)]
 struct FixtureFile {
     path: String,
-    contents: String,
+    contents: Vec<u8>,
     mode: u32,
 }
 
@@ -63,11 +63,11 @@ impl PackageFixture {
         self
     }
 
-    pub fn file(mut self, path: &str, contents: &str) -> Self {
+    pub fn file(mut self, path: &str, contents: &(impl AsRef<[u8]> + ?Sized)) -> Self {
         self.files.retain(|file| file.path != path);
         self.files.push(FixtureFile {
             path: path.to_string(),
-            contents: contents.to_string(),
+            contents: contents.as_ref().to_vec(),
             mode: FILE_MODE,
         });
         self
@@ -116,7 +116,7 @@ impl PackageFixture {
             &mut archive,
             &self.root_dir,
             "package.json",
-            &package_json,
+            package_json.as_bytes(),
             FILE_MODE,
         );
 
@@ -126,7 +126,7 @@ impl PackageFixture {
                 &mut archive,
                 &self.root_dir,
                 "index.js",
-                &self.default_index(),
+                self.default_index().as_bytes(),
                 FILE_MODE,
             );
         }
@@ -163,7 +163,7 @@ impl PackageFixture {
         self.files.retain(|file| file.path != path);
         self.files.push(FixtureFile {
             path: path.to_string(),
-            contents: contents.to_string(),
+            contents: contents.as_bytes().to_vec(),
             mode: EXECUTABLE_MODE,
         });
         self
@@ -199,7 +199,7 @@ fn append_file<W: std::io::Write>(
     archive: &mut tar::Builder<W>,
     root_dir: &str,
     path: &str,
-    contents: &str,
+    contents: &[u8],
     mode: u32,
 ) {
     let mut header = tar::Header::new_gnu();
@@ -208,11 +208,7 @@ fn append_file<W: std::io::Write>(
     header.set_mtime(0);
 
     archive
-        .append_data(
-            &mut header,
-            format!("{root_dir}/{path}"),
-            contents.as_bytes(),
-        )
+        .append_data(&mut header, format!("{root_dir}/{path}"), contents)
         .expect("fixture file appends to tarball");
 }
 

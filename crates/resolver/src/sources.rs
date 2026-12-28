@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -212,17 +213,27 @@ pub fn root_relative(path: &Path, root: &Path) -> String {
 
 /// Whether every local tarball in `lockfile`, which is in `root`, exists and matches its hash. One
 /// without a hash doesn't, as it could have changed.
-pub fn local_tarballs_match(lockfile: &Lockfile, root: &Path) -> bool {
-    lockfile
-        .packages
-        .values()
-        .all(|package| match &package.resolution {
-            LockedSource::LocalTarball { path, integrity } => {
-                let path = fsutil::normalize_lexically(&root.join(path));
-                matches_hash(&path, integrity.as_deref())
-            }
-            _ => true,
-        })
+pub async fn local_tarballs_match(lockfile: &Lockfile, root: &Path) -> bool {
+    let mut hashes_by_path: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for package in lockfile.packages.values() {
+        let LockedSource::LocalTarball { path, integrity } = &package.resolution else {
+            continue;
+        };
+        let Some(integrity) = integrity else {
+            return false;
+        };
+        hashes_by_path.entry(path).or_default().insert(integrity);
+    }
+    for (path, hashes) in hashes_by_path {
+        let path = fsutil::normalize_lexically(&root.join(path));
+        let Ok(bytes) = tokio::fs::read(&path).await else {
+            return false;
+        };
+        if !hashes.iter().all(|hash| matches_hash(&bytes, hash)) {
+            return false;
+        }
+    }
+    true
 }
 
 async fn download_tarball(
@@ -306,11 +317,8 @@ pub(crate) async fn stored_tarball(
     artifact_from(manifest, requested_name, source, Some(integrity))
 }
 
-fn matches_hash(path: &Path, integrity: Option<&str>) -> bool {
-    let Some(Ok(integrity)) = integrity.map(Integrity::parse) else {
-        return false;
-    };
-    std::fs::read(path).is_ok_and(|bytes| integrity.verify(&bytes).is_ok())
+fn matches_hash(bytes: &[u8], integrity: &str) -> bool {
+    Integrity::parse(integrity).is_ok_and(|integrity| integrity.verify(bytes).is_ok())
 }
 
 fn local_tarball_changed(error: IntegrityError) -> anyhow::Error {
@@ -412,30 +420,37 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_local_tarballs_match_only_with_the_locked_contents() {
+    #[tokio::test]
+    async fn test_local_tarballs_match_only_with_the_locked_contents() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("app");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(dir.path().join("ms.tgz"), "ms").unwrap();
         let hash = |contents: &str| Some(Integrity::sha512_of(contents.as_bytes()).to_string());
-        let matches = |path: &str, integrity: Option<String>| {
-            let source = LockedSource::LocalTarball {
-                path: path.to_string(),
-                integrity,
-            };
-            let package = LockedPackage::new("ms", "1.0.0", source);
+        let matches = async |tarballs: &[(&str, Option<String>)]| {
             let mut lockfile = Lockfile::default();
-            lockfile.packages.insert("ms@file".to_string(), package);
-            local_tarballs_match(&lockfile, &root)
+            for (index, (path, integrity)) in tarballs.iter().enumerate() {
+                let source = LockedSource::LocalTarball {
+                    path: path.to_string(),
+                    integrity: integrity.clone(),
+                };
+                let package = LockedPackage::new("ms", "1.0.0", source);
+                lockfile.packages.insert(format!("ms@{index}"), package);
+            }
+            local_tarballs_match(&lockfile, &root).await
         };
 
-        assert!(local_tarballs_match(&Lockfile::default(), &root));
-        assert!(matches("../ms.tgz", hash("ms")));
-        assert!(!matches("../ms.tgz", hash("other")));
-        assert!(!matches("../ms.tgz", Some("md5-abc".to_string())));
-        assert!(!matches("../ms.tgz", None));
-        assert!(!matches("../gone.tgz", hash("ms")));
+        assert!(matches(&[]).await);
+        assert!(matches(&[("../ms.tgz", hash("ms"))]).await);
+        assert!(matches(&[("../ms.tgz", hash("ms")), ("../ms.tgz", hash("ms"))]).await);
+        for (path, integrity) in [
+            ("../ms.tgz", hash("other")),
+            ("../ms.tgz", Some("md5-abc".to_string())),
+            ("../ms.tgz", None),
+            ("../gone.tgz", hash("ms")),
+        ] {
+            assert!(!matches(&[("../ms.tgz", hash("ms")), (path, integrity)]).await);
+        }
     }
 
     #[tokio::test]

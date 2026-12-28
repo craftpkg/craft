@@ -194,7 +194,7 @@ pub(crate) async fn is_up_to_date(
     let always_has_work = has_directories || has_hashes_to_add;
     !always_has_work
         && is_marked_installed(context, lockfile, mode).await
-        && local_tarballs_match(lockfile, &context.root)
+        && local_tarballs_match(lockfile, &context.root).await
 }
 
 fn lacks_tarball_hash(lockfile: &Lockfile) -> bool {
