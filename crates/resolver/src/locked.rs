@@ -24,6 +24,8 @@ pub struct LockPreferences {
     versions: HashMap<String, String>,
     /// What each tarball that isn't refreshed must contain, by its [`address`].
     tarballs: HashMap<LockedSource, TarballAnswer>,
+    /// The [`address`] of each local tarball, by its craft.lock key.
+    local_tarballs: HashMap<String, LockedSource>,
 }
 
 /// What craft.lock says about the contents of a tarball dependency.
@@ -137,10 +139,15 @@ impl LockPreferences {
     }
 
     fn lock_tarballs(&mut self, lockfile: &Lockfile) {
-        for package in lockfile.packages.values() {
+        for (key, package) in &lockfile.packages {
             let Some(locked) = locked_tarball(&package.resolution) else {
                 continue;
             };
+            let is_local = matches!(package.resolution, LockedSource::LocalTarball { .. });
+            if is_local {
+                self.local_tarballs
+                    .insert(key.clone(), address(&package.resolution));
+            }
             let known = self
                 .tarballs
                 .entry(address(&package.resolution))
@@ -286,6 +293,26 @@ impl LockPreferences {
             .get(&address(source))
             .cloned()
             .unwrap_or(Ok(LockedTarball::Unlocked))
+    }
+
+    /// [`Self::tarball`] for the local one at `path`, relative to the directory craft.lock is in.
+    /// Paths such as `~/ms.tgz`, or inside another package, are different ones on each machine, so
+    /// one that isn't locked is compared with the package `lock_use` names.
+    pub fn local_tarball(&self, lock_use: &LockUse, path: &str) -> TarballAnswer {
+        let source = LockedSource::LocalTarball {
+            path: path.to_string(),
+            integrity: None,
+        };
+        let locked = self.tarball(lock_use, &source)?;
+        let (LockedTarball::Unlocked, LockUse::Pinned(key) | LockUse::Recorded(key)) =
+            (&locked, lock_use)
+        else {
+            return Ok(locked);
+        };
+        match self.local_tarballs.get(key) {
+            Some(elsewhere) => self.tarball(lock_use, elsewhere),
+            None => Ok(locked),
+        }
     }
 
     fn preferred_commit(&self, clone_url: &str) -> Option<&str> {
@@ -698,6 +725,36 @@ mod tests {
             preferences.tarball(&recorded("ms@url"), &ms),
             Ok(LockedTarball::Unlocked)
         );
+    }
+
+    #[test]
+    fn test_local_tarballs_are_found_by_path_then_by_key() {
+        let local = |path: &str, contents: &[u8]| LockedSource::LocalTarball {
+            path: path.to_string(),
+            integrity: Some(Integrity::sha512_of(contents).to_string()),
+        };
+        let mut lockfile = lockfile();
+        for (key, source) in [
+            ("ms@home", local("../../home/me/ms.tgz", b"ms")),
+            ("foo@vendor", local("vendor/foo.tgz", b"foo")),
+        ] {
+            let package = LockedPackage::new("ms", "2.0.0", source);
+            lockfile.packages.insert(key.to_string(), package);
+        }
+        let preferences =
+            LockPreferences::from_lockfile(&lockfile, &BTreeSet::new(), Path::new("/work/app"));
+        let hash = |contents: &[u8]| Ok(LockedTarball::Hash(Integrity::sha512_of(contents)));
+        let answer = |lock_use: &LockUse, path: &str| preferences.local_tarball(lock_use, path);
+        let elsewhere = "../../home/you/ms.tgz";
+
+        for lock_use in [pinned("ms@home"), recorded("ms@home")] {
+            assert_eq!(answer(&lock_use, elsewhere), hash(b"ms"));
+            assert_eq!(answer(&lock_use, "vendor/foo.tgz"), hash(b"foo"));
+        }
+        assert_eq!(answer(&LockUse::Preferred, "vendor/foo.tgz"), hash(b"foo"));
+        for lock_use in [LockUse::Preferred, recorded("react@18.3.1")] {
+            assert_eq!(answer(&lock_use, elsewhere), Ok(LockedTarball::Unlocked));
+        }
     }
 
     #[test]

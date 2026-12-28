@@ -1,13 +1,13 @@
 use crate::locked::{BrokenHash, LockPreferences, LockedTarball, RecordedDependencies};
 use crate::sources::{
     RemoteTarball, fetch_remote_tarball, resolve_directory, resolve_git, resolve_link,
-    resolve_local_tarball, resolve_path, stored_tarball,
+    resolve_local_tarball, resolve_path, root_relative, stored_tarball,
 };
 use crate::{ArtifactSource, NpmResolver, ResolvedArtifact, download_artifact::DownloadArtifact};
 use anyhow::{Context as _, anyhow};
 use contract::{Context, IntegrityError, LockfileError, Result, SpecError, UpdateHint};
 use lockfile::{LockedSource, Lockfile};
-use network::Network;
+use network::{Integrity, Network};
 use package::{DependencySpec, InstallPackage, LockUse};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -163,7 +163,9 @@ impl Resolver {
             DependencySpec::File { path, .. } => {
                 let path = resolve_path(base_dir, path);
                 if path.is_file() {
-                    resolve_local_tarball(&self.context, requested_name, path).await
+                    let required = self.required_contents(package, &path)?;
+                    resolve_local_tarball(&self.context, requested_name, path, required.as_ref())
+                        .await
                 } else {
                     resolve_directory(requested_name, path).await
                 }
@@ -199,6 +201,31 @@ impl Resolver {
         }
     }
 
+    /// The hash that the local tarball at `path` must have. Only frozen installs require one; others
+    /// take the file as it is.
+    fn required_contents(
+        &self,
+        package: &InstallPackage,
+        path: &Path,
+    ) -> Result<Option<Integrity>> {
+        if !self.is_frozen {
+            return Ok(None);
+        }
+        let path = root_relative(path, &self.context.root);
+        let locked = self
+            .locked
+            .local_tarball(&package.lock_use, &path)
+            .map_err(|broken| broken_hash(broken, path, UpdateHint::Install))?;
+        match locked {
+            LockedTarball::Hash(hash) | LockedTarball::HashOrNew(hash) => Ok(Some(hash)),
+            LockedTarball::WithoutHash => Ok(None),
+            LockedTarball::Unlocked => Err(LockfileError::NotLocked {
+                dependency: package.to_string(),
+            }
+            .into()),
+        }
+    }
+
     async fn resolve_remote_tarball(
         &self,
         package: &InstallPackage,
@@ -208,16 +235,7 @@ impl Resolver {
         let locked = self
             .locked
             .tarball(&package.lock_use, &tarball_source(url))
-            .map_err(|broken| match broken {
-                BrokenHash::Different => LockfileError::DifferentHashes {
-                    address: url.to_string(),
-                    hint: update_hint(package),
-                },
-                BrokenHash::Unreadable(integrity) => LockfileError::UnreadableHash {
-                    error: IntegrityError::Invalid { integrity },
-                    hint: update_hint(package),
-                },
-            })?;
+            .map_err(|broken| broken_hash(broken, url.to_string(), update_hint(package)))?;
         let is_missing = self.is_frozen && locked == LockedTarball::Unlocked;
         if is_missing {
             return Err(LockfileError::NotLocked {
@@ -304,12 +322,23 @@ fn tarball_source(url: &str) -> LockedSource {
     }
 }
 
-/// How to accept new contents for the tarball `package` asks for. Pinned ones are dependencies of
-/// the project, which can be updated by name; others may be deeper, or not in craft.lock by name.
+fn broken_hash(broken: BrokenHash, address: String, hint: UpdateHint) -> LockfileError {
+    match broken {
+        BrokenHash::Different => LockfileError::DifferentHashes { address, hint },
+        BrokenHash::Unreadable(integrity) => LockfileError::UnreadableHash {
+            error: IntegrityError::Invalid { integrity },
+            hint,
+        },
+    }
+}
+
+/// How to accept new contents for the tarball at the URL `package` asks for. Pinned ones are
+/// dependencies of the project, which can be updated by name; others may be deeper, or not in
+/// craft.lock by name.
 fn update_hint(package: &InstallPackage) -> UpdateHint {
     match package.lock_use {
-        LockUse::Pinned(_) => UpdateHint {
-            command: format!("craft update {}", package.name),
+        LockUse::Pinned(_) => UpdateHint::Update {
+            name: Some(package.name.clone()),
             member: None,
         },
         _ => UpdateHint::everything(),

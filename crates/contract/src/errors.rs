@@ -189,26 +189,44 @@ impl LockfileError {
 
 /// The command that accepts the contents a tarball has now.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateHint {
-    pub command: String,
-    /// The workspace package to run it in, when it matters and isn't the root.
-    pub member: Option<String>,
+pub enum UpdateHint {
+    Update {
+        /// The dependency to update; `None` for all.
+        name: Option<String>,
+        /// The workspace package to run it in, when it matters and isn't the root.
+        member: Option<String>,
+    },
+    /// `craft install`, which accepts every local tarball wherever it runs.
+    Install,
 }
 
 impl UpdateHint {
     /// `craft update` without names, which accepts every tarball wherever it runs.
     pub fn everything() -> Self {
-        Self {
-            command: "craft update".to_string(),
+        Self::Update {
+            name: None,
             member: None,
+        }
+    }
+
+    /// Says to run it in the workspace package `importer`, if that matters.
+    pub fn run_in(&mut self, importer: &str) {
+        if let Self::Update { member, .. } = self {
+            *member = Some(importer.to_string());
         }
     }
 }
 
 impl Display for UpdateHint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "`{}`", self.command)?;
-        match &self.member {
+        let Self::Update { name, member } = self else {
+            return write!(f, "`craft install`");
+        };
+        match name {
+            Some(name) => write!(f, "`craft update {name}`")?,
+            None => write!(f, "`craft update`")?,
+        }
+        match member {
             Some(member) => write!(f, " in {member}"),
             None => Ok(()),
         }

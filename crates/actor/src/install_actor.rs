@@ -6,7 +6,7 @@ use contract::{Actor, Context, LockfileError, Pipeline, Result};
 use lockfile::Lockfile;
 use package::{InstallPackage, PackageJson};
 use pipeline::{InstallPipe, LinkerPipe};
-use resolver::has_conflicting_peers;
+use resolver::{has_conflicting_peers, local_tarballs_match};
 
 use crate::active_workspace::ActiveWorkspace;
 use crate::lock_state::{
@@ -72,8 +72,9 @@ impl Actor<InstallOptions> for InstallActor {
         if self.options.clean {
             remove_node_modules(&active.node_modules_dirs()).await?;
         }
+        let keeps_lockfile = is_frozen || self.options.production;
         if let Some(lockfile) = matching_lockfile
-            && is_up_to_date(&self.context, lockfile, &mode).await
+            && is_up_to_date(&self.context, lockfile, &mode, keeps_lockfile).await
         {
             self.context.reporter.line("Already up to date");
             return Ok(());
@@ -89,11 +90,13 @@ impl Actor<InstallOptions> for InstallActor {
         LinkerPipe::new(&self.context, graph.clone()).run().await?;
         run_install_scripts(&self.context, graph.clone(), &active, &policy, true).await?;
 
-        let keeps_lockfile = is_frozen || self.options.production;
         let installed_lockfile = match lockfile.as_ref().filter(|_| keeps_lockfile) {
             Some(lockfile) => {
-                let is_installed_as_locked =
-                    matching_lockfile.is_some() && !has_conflicting_peers(lockfile);
+                let has_locked_contents =
+                    is_frozen || local_tarballs_match(lockfile, &self.context.root);
+                let is_installed_as_locked = matching_lockfile.is_some()
+                    && !has_conflicting_peers(lockfile)
+                    && has_locked_contents;
                 if is_installed_as_locked {
                     mark_installed(&self.context, lockfile, &mode).await?;
                 }

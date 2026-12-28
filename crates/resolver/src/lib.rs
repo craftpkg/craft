@@ -20,5 +20,5 @@ pub use resolved_artifact::{
     ArtifactSource, ResolvedArtifact, full_hash, path_segment, short_hash,
 };
 pub use resolver::Resolver;
-pub use sources::resolve_path;
+pub use sources::{local_tarballs_match, resolve_path, root_relative};
 pub use unprovided_peers::has_conflicting_peers;

@@ -11,7 +11,7 @@ use pipeline::{
     INSTALLED_STATE, ScriptPolicy, Specifiers, VIRTUAL_STORE_DIR, declared_bins,
     lockfile_from_graph,
 };
-use resolver::ResolutionGraph;
+use resolver::{ResolutionGraph, local_tarballs_match};
 
 use crate::active_workspace::installed_dependencies;
 use crate::install_actor::manifest_packages;
@@ -178,17 +178,38 @@ fn lock_use(lockfile: Option<&Lockfile>, importer: &str, package: &InstallPackag
 
 /// True when `node_modules` is what `lockfile` describes, so there is nothing to do as long as
 /// [`lock_differences`] finds none. `file:` directories always reinstall, since their source may
-/// have changed.
+/// have changed; `file:` tarballs do when they have. An install that `keeps_lockfile` can't add the
+/// hash of a tarball that craft.lock has none for.
 pub(crate) async fn is_up_to_date(
     context: &Context,
     lockfile: &Lockfile,
     mode: &InstallMode<'_>,
+    keeps_lockfile: bool,
 ) -> bool {
     let has_directories = lockfile
         .packages
         .values()
         .any(|package| matches!(package.resolution, LockedSource::Directory { .. }));
-    !has_directories && is_marked_installed(context, lockfile, mode).await
+    let has_hashes_to_add = !keeps_lockfile && lacks_tarball_hash(lockfile);
+    let always_has_work = has_directories || has_hashes_to_add;
+    !always_has_work
+        && is_marked_installed(context, lockfile, mode).await
+        && local_tarballs_match(lockfile, &context.root)
+}
+
+fn lacks_tarball_hash(lockfile: &Lockfile) -> bool {
+    lockfile.packages.values().any(|package| {
+        matches!(
+            package.resolution,
+            LockedSource::Tarball {
+                integrity: None,
+                ..
+            } | LockedSource::LocalTarball {
+                integrity: None,
+                ..
+            }
+        )
+    })
 }
 
 /// True when `node_modules` was last laid out from `lockfile`, and no package has lost its own

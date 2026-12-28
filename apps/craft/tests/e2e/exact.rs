@@ -864,27 +864,320 @@ fn adding_another_package_refuses_a_changed_tarball() {
 #[test]
 fn a_locked_tarball_without_a_hash_gets_one() {
     let registry = MockRegistry::start();
-    let project = project_with_tarball(&registry, &["ms"]);
-    let locked = project.read_file("craft.lock");
-    let mut lock = lockfile(&project);
-    let packages = lock["packages"].as_object_mut().expect("packages");
-    for package in packages.values_mut() {
-        let resolution = package["resolution"].as_object_mut().expect("resolution");
-        assert!(resolution.remove("integrity").is_some());
-    }
-    project.write_file("craft.lock", &lock.to_string());
+    for project in [
+        project_with_tarball(&registry, &["ms"]),
+        project_with_local_tarball(&registry),
+    ] {
+        let locked = project.read_file("craft.lock");
+        let mut lock = lockfile(&project);
+        let packages = lock["packages"].as_object_mut().expect("packages");
+        for package in packages.values_mut() {
+            let resolution = package["resolution"].as_object_mut().expect("resolution");
+            assert!(resolution.remove("integrity").is_some());
+        }
+        let without_hash = lock.to_string();
+        project.write_file("craft.lock", &without_hash);
+        remove_installed_files(&project);
 
-    remove_installed_files(&project);
+        for args in [
+            &["install", "--production"][..],
+            &["ci"],
+            &["install", "--frozen-lockfile"],
+        ] {
+            project.craft().args(args).assert().success();
+            assert_eq!(project.read_file("craft.lock"), without_hash);
+        }
+        project.craft().arg("install").assert().success();
+
+        assert_eq!(project.read_file("craft.lock"), locked);
+        assert_up_to_date(&project, &["install"]);
+    }
+}
+
+#[test]
+fn installs_that_keep_the_lockfile_do_without_the_hash_of_a_tarball_url() {
+    let registry = MockRegistry::start();
+    let project = project_with_tarball(&registry, &["ms"]);
+    let key = format!("ms@{}", registry.tarball_url("ms", "2.0.0"));
+    set_locked_hash(&project, &key, Value::Null);
+
+    for args in [
+        &["install", "--frozen-lockfile"],
+        &["install", "--production"],
+    ] {
+        project.craft().args(args).assert().success();
+        assert_up_to_date(&project, args);
+    }
+}
+
+#[test]
+fn install_picks_up_a_rebuilt_local_tarball() {
+    let registry = MockRegistry::start();
+    let spec = "file:./vendor/ms.tgz";
+    let project = Project::new(
+        &registry,
+        json!({ "dependencies": { "ms": spec, "alias": spec } }),
+    );
+    write_local_tarball(&project, ORIGINAL_MS);
+    project.craft().arg("install").assert().success();
+    assert_up_to_date(&project, &["install"]);
+
+    for (index, contents) in [(CHANGED_MS, "changed"), (ORIGINAL_MS, "original")] {
+        let lockfile = project.read_file("craft.lock");
+        write_local_tarball(&project, index);
+
+        project
+            .craft()
+            .arg("install")
+            .assert()
+            .success()
+            .stdout(contains("new contents: ms (vendor/ms.tgz)\n"));
+
+        for name in ["ms", "alias"] {
+            assert_eq!(project.require(name), Ok(json!(contents)));
+        }
+        assert_ne!(project.read_file("craft.lock"), lockfile);
+        assert_up_to_date(&project, &["install"]);
+        assert_up_to_date(&project, &["install", "--frozen-lockfile"]);
+    }
+}
+
+#[test]
+fn frozen_installs_refuse_a_rebuilt_local_tarball() {
+    let registry = MockRegistry::start();
+    let spec = "file:./vendor/ms.tgz";
+    for manifest in [
+        json!({ "dependencies": { "ms": spec } }),
+        json!({ "optionalDependencies": { "ms": spec } }),
+        json!({ "dependencies": { "lib": "file:./lib" } }),
+        json!({ "optionalDependencies": { "lib": "file:./lib" } }),
+    ] {
+        let project = Project::new(&registry, manifest);
+        let lib = json!({
+            "name": "lib",
+            "version": "1.0.0",
+            "optionalDependencies": { "ms": "file:../vendor/ms.tgz" },
+        });
+        project.write_file("lib/package.json", &lib.to_string());
+        write_local_tarball(&project, ORIGINAL_MS);
+        project.craft().arg("install").assert().success();
+        project.craft().arg("ci").assert().success();
+        let lockfile = project.read_file("craft.lock");
+        write_local_tarball(&project, CHANGED_MS);
+
+        for args in [&["install", "--frozen-lockfile"][..], &["ci"]] {
+            project.craft().args(args).assert().failure().stderr(
+                contains("tarball integrity mismatch: expected sha512-").and(contains(
+                    "\n  hint: the file has changed since craft.lock was written; \
+                     if you expected that, run `craft install`\n",
+                )),
+            );
+            assert_eq!(project.read_file("craft.lock"), lockfile);
+        }
+
+        project.craft().arg("install").assert().success();
+        project.craft().arg("ci").assert().success();
+    }
+}
+
+#[test]
+fn adding_and_updating_accept_a_rebuilt_local_tarball() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("other", "1.0.0"));
+    for args in [&["add", "other"][..], &["update"], &["update", "ms"]] {
+        let project = project_with_local_tarball(&registry);
+        write_local_tarball(&project, CHANGED_MS);
+
+        project.craft().args(args).assert().success();
+
+        assert_eq!(project.require("ms"), Ok(json!("changed")));
+        project.craft().arg("ci").assert().success();
+    }
+}
+
+#[test]
+fn removing_a_package_ignores_a_rebuilt_local_tarball() {
+    let registry = MockRegistry::start();
+    registry.publish(PackageFixture::new("other", "1.0.0"));
+    let project = project_with_local_tarball(&registry);
+    project.craft().args(["add", "other"]).assert().success();
+    write_local_tarball(&project, CHANGED_MS);
+
+    project.craft().args(["remove", "other"]).assert().success();
+
+    assert_eq!(project.require("ms"), Ok(json!("original")));
+    project.craft().arg("install").assert().success();
+    assert_eq!(project.require("ms"), Ok(json!("changed")));
+}
+
+#[test]
+fn a_rebuilt_local_tarball_of_a_member_is_accepted_from_anywhere() {
+    let registry = MockRegistry::start();
+    let project = Project::workspace(
+        &registry,
+        json!({ "name": "repo", "workspaces": ["packages/*"] }),
+        &[
+            (
+                "packages/x",
+                json!({ "name": "x", "dependencies": { "ms": "file:../../vendor/ms.tgz" } }),
+            ),
+            ("packages/y", json!({ "name": "y" })),
+        ],
+    );
+    write_local_tarball(&project, ORIGINAL_MS);
+    project.craft().arg("install").assert().success();
+    write_local_tarball(&project, CHANGED_MS);
 
     project
         .craft()
-        .args(["install", "--frozen-lockfile"])
+        .arg("ci")
+        .assert()
+        .failure()
+        .stderr(contains("if you expected that, run `craft install`\n"));
+
+    project
+        .craft_in("packages/y")
+        .arg("install")
         .assert()
         .success();
-    std::fs::remove_dir_all(project.path().join("node_modules")).expect("remove node_modules");
-    project.craft().arg("install").assert().success();
+    assert_eq!(
+        project.require_from("packages/x", "ms"),
+        Ok(json!("changed"))
+    );
+    project.craft().arg("ci").assert().success();
+}
 
-    assert_eq!(project.read_file("craft.lock"), locked);
+#[test]
+fn only_frozen_installs_refuse_broken_hashes_of_a_local_tarball() {
+    let key = "ms@file:vendor/ms.tgz";
+    for (has_other_entry, message) in [
+        (true, "craft.lock has different hashes for vendor/ms.tgz\n"),
+        (false, "unsupported or malformed integrity: md5-abc\n"),
+    ] {
+        let registry = MockRegistry::start();
+        let project = project_with_local_tarball(&registry);
+        let locked = project.read_file("craft.lock");
+        if has_other_entry {
+            let mut lock = lockfile(&project);
+            lock["packages"]["aaa@file:vendor/ms.tgz"] = lock["packages"][key].clone();
+            project.write_file("craft.lock", &lock.to_string());
+        }
+        set_locked_hash(&project, key, json!("md5-abc"));
+
+        for args in [&["install", "--frozen-lockfile"][..], &["ci"]] {
+            project
+                .craft()
+                .args(args)
+                .assert()
+                .failure()
+                .stderr(contains(message).and(contains(
+                    "  hint: to accept the file as it is, run `craft install`\n",
+                )));
+        }
+
+        project.craft().arg("install").assert().success();
+        assert_eq!(project.read_file("craft.lock"), locked);
+        project.craft().arg("ci").assert().success();
+    }
+}
+
+#[test]
+fn a_missing_local_tarball_is_not_up_to_date() {
+    let registry = MockRegistry::start();
+    let project = project_with_local_tarball(&registry);
+    std::fs::remove_file(project.path().join("vendor/ms.tgz")).expect("remove the tarball");
+
+    for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+        project
+            .craft()
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(contains("failed to install ms@file:./vendor/ms.tgz"));
+    }
+}
+
+#[test]
+fn a_deeper_local_tarball_missing_from_the_lockfile_fails_a_frozen_install() {
+    let registry = MockRegistry::start();
+    let project = Project::new(
+        &registry,
+        json!({ "dependencies": { "lib": "file:./lib" } }),
+    );
+    project.write_file(
+        "lib/package.json",
+        r#"{ "name": "lib", "version": "1.0.0" }"#,
+    );
+    project.craft().arg("install").assert().success();
+    write_local_tarball(&project, ORIGINAL_MS);
+    let lib = json!({
+        "name": "lib",
+        "version": "1.0.0",
+        "dependencies": { "ms": "file:../vendor/ms.tgz" },
+    });
+    project.write_file("lib/package.json", &lib.to_string());
+
+    project
+        .craft()
+        .arg("ci")
+        .assert()
+        .failure()
+        .stderr(contains(
+            "ms@file:../vendor/ms.tgz is not in craft.lock; run `craft install`",
+        ));
+
+    project.craft().arg("install").assert().success();
+    project.craft().arg("ci").assert().success();
+}
+
+#[test]
+fn a_local_tarball_in_another_home_directory_is_compared() {
+    let registry = MockRegistry::start();
+    let project = Project::new(
+        &registry,
+        json!({ "dependencies": { "ms": "file:~/ms.tgz" } }),
+    );
+    let homes = tempfile::tempdir().expect("home directories");
+    for (home, index) in [
+        ("one", ORIGINAL_MS),
+        ("same", ORIGINAL_MS),
+        ("other", CHANGED_MS),
+    ] {
+        let tarball = PackageFixture::new("ms", "2.0.0").file("index.js", index);
+        std::fs::create_dir(homes.path().join(home)).expect("create a home directory");
+        std::fs::write(homes.path().join(home).join("ms.tgz"), tarball.tarball())
+            .expect("write ms.tgz");
+    }
+    let craft_at = |home: &str, command: &str| {
+        let mut craft = project.craft();
+        craft.env("HOME", homes.path().join(home)).arg(command);
+        craft.assert()
+    };
+
+    craft_at("one", "install").success();
+    craft_at("same", "ci").success();
+    craft_at("other", "ci")
+        .failure()
+        .stderr(contains("tarball integrity mismatch"));
+}
+
+#[test]
+fn a_production_install_does_not_mistake_a_rebuilt_tarball_for_the_locked_one() {
+    let registry = MockRegistry::start();
+    let project = project_with_local_tarball(&registry);
+    let lockfile = project.read_file("craft.lock");
+
+    for (index, contents) in [(CHANGED_MS, "changed"), (ORIGINAL_MS, "original")] {
+        write_local_tarball(&project, index);
+        project
+            .craft()
+            .args(["install", "--production"])
+            .assert()
+            .success();
+
+        assert_eq!(project.require("ms"), Ok(json!(contents)));
+        assert_eq!(project.read_file("craft.lock"), lockfile);
+    }
 }
 
 #[test]
@@ -1027,6 +1320,34 @@ fn project_with_tarball(registry: &MockRegistry, dependencies: &[&str]) -> Proje
     let project = Project::new(registry, manifest);
     project.craft().arg("install").assert().success();
     project
+}
+
+/// An installed project with `ms` from `vendor/ms.tgz`.
+fn project_with_local_tarball(registry: &MockRegistry) -> Project {
+    let project = Project::new(
+        registry,
+        json!({ "dependencies": { "ms": "file:./vendor/ms.tgz" } }),
+    );
+    write_local_tarball(&project, ORIGINAL_MS);
+    project.craft().arg("install").assert().success();
+    project
+}
+
+/// Builds `vendor/ms.tgz` with this `index.js`.
+fn write_local_tarball(project: &Project, index: &str) {
+    let tarball = PackageFixture::new("ms", "2.0.0").file("index.js", index);
+    let vendor = project.path().join("vendor");
+    std::fs::create_dir_all(&vendor).expect("create vendor");
+    std::fs::write(vendor.join("ms.tgz"), tarball.tarball()).expect("write ms.tgz");
+}
+
+fn assert_up_to_date(project: &Project, args: &[&str]) {
+    project
+        .craft()
+        .args(args)
+        .assert()
+        .success()
+        .stdout(contains("Already up to date"));
 }
 
 /// A project locked with `dependency`, whose tarball of `ms` was replaced on the server since and
@@ -1174,6 +1495,13 @@ fn write_lib(project: &Project, ms_range: &str) {
 
 fn lockfile(project: &Project) -> Value {
     serde_json::from_str(&project.read_file("craft.lock")).expect("craft.lock is valid JSON")
+}
+
+/// `null` for an entry without a hash.
+fn set_locked_hash(project: &Project, key: &str, hash: Value) {
+    let mut lock = lockfile(project);
+    lock["packages"][key]["resolution"]["integrity"] = hash;
+    project.write_file("craft.lock", &lock.to_string());
 }
 
 fn remove_locked_package(project: &Project, key: &str) {

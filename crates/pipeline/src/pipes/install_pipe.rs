@@ -549,7 +549,7 @@ fn updated_in(importer: &str, mut error: anyhow::Error) -> anyhow::Error {
         .downcast_mut()
         .and_then(LockfileError::update_hint_mut);
     if let Some(hint) = hint {
-        hint.member = Some(importer.to_string());
+        hint.run_in(importer);
     }
     error
 }

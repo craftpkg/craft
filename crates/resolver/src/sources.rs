@@ -2,7 +2,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, anyhow, bail};
-use contract::{Context, IntegrityError, NetworkMode, PackageError, Result};
+use contract::{
+    Context, IntegrityError, LockfileError, NetworkMode, PackageError, Result, UpdateHint,
+};
+use lockfile::{LockedSource, Lockfile};
 use network::{Integrity, Network};
 use package::{PackageJson, PlatformConstraints};
 use tarball::gzip::unzip;
@@ -53,15 +56,20 @@ pub(crate) async fn resolve_link(
     )
 }
 
-/// `file:<tarball>`: extracted into the cache by content hash, so an unchanged file is reused.
+/// `file:<tarball>`: extracted into the cache by content hash, so an unchanged file is reused. It
+/// must match `required`, the hash in craft.lock, if there is one.
 pub(crate) async fn resolve_local_tarball(
     context: &Context,
     requested_name: Option<&str>,
     path: PathBuf,
+    required: Option<&Integrity>,
 ) -> Result<ResolvedArtifact> {
     let bytes = tokio::fs::read(&path)
         .await
         .with_context(|| format!("failed to read {}", path.display()))?;
+    if let Some(required) = required {
+        required.verify(&bytes).map_err(local_tarball_changed)?;
+    }
     let integrity = store_tarball(context, &bytes)
         .await
         .with_context(|| format!("failed to extract {}", path.display()))?;
@@ -194,6 +202,29 @@ pub fn resolve_path(base_dir: &Path, path: &str) -> PathBuf {
     fsutil::normalize_lexically(&joined)
 }
 
+/// `path` as craft.lock has it: relative to `root`, the directory craft.lock is in, and with `/` on
+/// every platform.
+pub fn root_relative(path: &Path, root: &Path) -> String {
+    fsutil::relative_target(&root.join("package.json"), path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Whether every local tarball in `lockfile`, which is in `root`, exists and matches its hash. One
+/// without a hash doesn't, as it could have changed.
+pub fn local_tarballs_match(lockfile: &Lockfile, root: &Path) -> bool {
+    lockfile
+        .packages
+        .values()
+        .all(|package| match &package.resolution {
+            LockedSource::LocalTarball { path, integrity } => {
+                let path = fsutil::normalize_lexically(&root.join(path));
+                matches_hash(&path, integrity.as_deref())
+            }
+            _ => true,
+        })
+}
+
 async fn download_tarball(
     context: &Context,
     network: &Network,
@@ -275,6 +306,25 @@ pub(crate) async fn stored_tarball(
     artifact_from(manifest, requested_name, source, Some(integrity))
 }
 
+fn matches_hash(path: &Path, integrity: Option<&str>) -> bool {
+    let Some(Ok(integrity)) = integrity.map(Integrity::parse) else {
+        return false;
+    };
+    std::fs::read(path).is_ok_and(|bytes| integrity.verify(&bytes).is_ok())
+}
+
+fn local_tarball_changed(error: IntegrityError) -> anyhow::Error {
+    match error {
+        IntegrityError::Mismatch { expected, actual } => LockfileError::TarballChanged {
+            expected,
+            actual,
+            hint: UpdateHint::Install,
+        }
+        .into(),
+        other => other.into(),
+    }
+}
+
 fn tarball_entry(context: &Context, integrity: &Integrity) -> PathBuf {
     store_entry(context, "tarball", &integrity.to_string())
 }
@@ -340,6 +390,7 @@ fn describe(source: &ArtifactSource) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lockfile::LockedPackage;
 
     #[test]
     fn test_resolve_path_normalizes_relative_paths() {
@@ -351,6 +402,40 @@ mod tests {
             resolve_path(Path::new("/work/app"), "/opt/lib"),
             PathBuf::from("/opt/lib")
         );
+    }
+
+    #[test]
+    fn test_paths_outside_the_root_are_relative_too() {
+        assert_eq!(
+            root_relative(Path::new("/work/shared/lib"), Path::new("/work/app")),
+            "../shared/lib"
+        );
+    }
+
+    #[test]
+    fn test_local_tarballs_match_only_with_the_locked_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("app");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(dir.path().join("ms.tgz"), "ms").unwrap();
+        let hash = |contents: &str| Some(Integrity::sha512_of(contents.as_bytes()).to_string());
+        let matches = |path: &str, integrity: Option<String>| {
+            let source = LockedSource::LocalTarball {
+                path: path.to_string(),
+                integrity,
+            };
+            let package = LockedPackage::new("ms", "1.0.0", source);
+            let mut lockfile = Lockfile::default();
+            lockfile.packages.insert("ms@file".to_string(), package);
+            local_tarballs_match(&lockfile, &root)
+        };
+
+        assert!(local_tarballs_match(&Lockfile::default(), &root));
+        assert!(matches("../ms.tgz", hash("ms")));
+        assert!(!matches("../ms.tgz", hash("other")));
+        assert!(!matches("../ms.tgz", Some("md5-abc".to_string())));
+        assert!(!matches("../ms.tgz", None));
+        assert!(!matches("../gone.tgz", hash("ms")));
     }
 
     #[tokio::test]

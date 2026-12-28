@@ -81,7 +81,7 @@ fn hint(error: &anyhow::Error) -> Option<String> {
             LockfileError::DifferentHashes { hint, .. }
             | LockfileError::UnreadableHash { hint, .. },
         ) => {
-            return Some(format!("to accept the file the server has now, run {hint}"));
+            return Some(format!("to accept the file as it is, run {hint}"));
         }
         _ => {}
     }
