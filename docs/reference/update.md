@@ -23,7 +23,7 @@ Plus the [global options](./cli#global-options).
 Without `--latest`, `package.json` doesn't change. craft moves dependencies to the newest versions their ranges allow, ignoring their locked versions:
 
 - **`craft update`** moves all your dependencies, and their own dependencies too.
-- **`craft update express`** moves `express`. Its own dependencies stay on their locked versions unless `express` itself moves. Then each gets the highest version in `craft.lock` that fits, or the newest one when none does. Your other dependencies keep what's locked.
+- **`craft update express`** moves `express`. Its own dependencies stay on their locked versions unless `express` itself moves. Then each gets the highest version in `craft.lock` that fits, or the newest one when none does. If `craft.lock` already has the new version of `express`, you get the dependencies recorded for it. Your other dependencies keep what's locked.
 
 ```text
 $ craft update
@@ -40,7 +40,7 @@ In a [workspace](/guide/workspaces#update-dependencies), only the package you ar
 
 ## Tarball URLs
 
-An update downloads [tarball URLs](/guide/dependency-sources#tarball-urls) again. When a file has changed, craft accepts it, records its new hash in `craft.lock` and tells you:
+An update downloads the [tarball URLs](/guide/dependency-sources#tarball-urls) it updates again. When a file has changed, craft accepts it, records its new hash in `craft.lock` and tells you:
 
 ```text
 $ craft update foo

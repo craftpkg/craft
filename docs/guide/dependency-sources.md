@@ -103,7 +103,7 @@ error: failed to install ms@https://example.com/ms.tgz
   hint: the file has changed since craft.lock was written; if you expected that, run `craft update ms`
 ```
 
-[`craft update ms`](/reference/update#tarball-urls) downloads the URL again and records the new hash, and so does `craft add` with the same URL. With `--offline`, both use the earlier download.
+[`craft update ms`](/reference/update#tarball-urls) downloads the URL again and records the new hash, and so does `craft add` with the same URL. For a tarball that another package depends on, run `craft update` without names. With `--offline`, both use the earlier download.
 
 ## Local packages
 

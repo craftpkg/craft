@@ -4,7 +4,7 @@ An install has three stages: **resolve** the dependency graph, **fetch** each pa
 
 ## The global store
 
-Every package is downloaded once, checked against its integrity hash while it streams to disk, and extracted into the store:
+Every package is downloaded once (an update downloads [tarball URLs](./dependency-sources#tarball-urls) again), checked against its integrity hash while it streams to disk, and extracted into the store:
 
 ```text
 ~/.craft/

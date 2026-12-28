@@ -78,7 +78,7 @@ Packages for other platforms, such as the Linux build of a native module when yo
 
 - **Locked versions win.** A direct dependency whose specifier hasn't changed keeps exactly its locked version, even when newer matching versions exist. Git dependencies stay on their locked commit.
 - **Deeper dependencies** stay on exactly the version recorded for the package that needs them. So `craft add` can leave two versions side by side: after `craft add ms`, a package that was locked to an older `ms` keeps the older one. `craft update` brings them together when the ranges allow it.
-- **Peers that nobody provides** stay on their recorded version too.
+- **Peers that nobody provides** stay on their recorded version too. In a [production install](./ci#install) that includes the peers only your `devDependencies` provide.
 - **Tarballs must match their hash.** When the file behind a tarball URL has changed since it was locked, the install stops. See [Tarball URLs](./dependency-sources#tarball-urls).
 - **Changed specifiers re-resolve.** Edit a range in `package.json` and only that dependency resolves afresh; its own dependencies still prefer what's locked.
 - **`craft add` resolves the packages you name afresh**, so `craft add react` gets the latest even if an older `react` is locked.
@@ -124,6 +124,8 @@ After a `craft remove`, `craft.lock` can hold several versions of a peer that no
 ```text
 warning: craft.lock has several versions of peer core for plugin@1.0.0: 1.0.0, 1.1.0; installing 1.1.0 for all, run `craft install` to update it
 ```
+
+A [production install](./ci#install) can print this warning for a correct `craft.lock` too, and then says what to do instead.
 
 ## Versions
 

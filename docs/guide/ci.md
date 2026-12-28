@@ -20,6 +20,14 @@ Production images can leave out `devDependencies`:
 craft install --frozen-lockfile --production
 ```
 
+When a package needs a peer that only your `devDependencies` provide, craft still installs that peer, at the version in `craft.lock`. It can't when `devDependencies` gave the same package different versions of the peer, for example in two members of a workspace. craft then picks one and warns:
+
+```text
+warning: craft.lock has several versions of peer core for plugin@1.0.0: 1.0.0, 1.1.0; installing 1.1.0 for all, add core to `dependencies` to choose one
+```
+
+Peers marked as optional are left out when only `devDependencies` provide them.
+
 ## Cache the store
 
 `craft ci` needs no registry metadata, only tarballs, and finds those in the store when it's warm. Cache `~/.craft/store` (or `$CRAFT_HOME/store`) keyed on the lockfile.
